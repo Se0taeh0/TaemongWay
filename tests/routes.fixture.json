@@ -1,0 +1,40 @@
+{
+  "owner_id": 1,
+  "allowed_chats": [
+    -2,
+    -3
+  ],
+  "guest_chat": -4,
+  "default": {
+    "engine": "claude",
+    "model": "sonnet"
+  },
+  "scheduled_claude": "sonnet",
+  "allow_scheduled_scripts": false,
+  "job_rooms": {
+    "weekly": "-2:5",
+    "daily": "-2:5",
+    "collect": "-2:5",
+    "report": "-2:5"
+  },
+  "share_rooms": [],
+  "excluded_share_topics": [
+    "4837",
+    "6707"
+  ],
+  "peer_rooms": {},
+  "limits": {},
+  "unlimited_rooms": [],
+  "quota_providers": [],
+  "browser_sites": {},
+  "choices": [
+    {
+      "engine": "claude",
+      "model": "sonnet"
+    },
+    {
+      "engine": "codex",
+      "model": "gpt-5"
+    }
+  ]
+}

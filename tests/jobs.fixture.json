@@ -1,0 +1,52 @@
+{
+  "jobs": [
+    {
+      "id": "a2449637efe2",
+      "name": "daily",
+      "schedule": {
+        "expr": "59 23 * * *"
+      },
+      "local": false,
+      "script": null,
+      "no_agent": false,
+      "model": "fixture",
+      "prompt": "offline fixture"
+    },
+    {
+      "id": "96f719ca7474",
+      "name": "weekly",
+      "schedule": {
+        "expr": "0 4 * * 0"
+      },
+      "local": false,
+      "script": null,
+      "no_agent": false,
+      "model": "fixture",
+      "prompt": "offline fixture"
+    },
+    {
+      "id": "41dff5b62ad9",
+      "name": "collect",
+      "schedule": {
+        "expr": "0 5 * * *"
+      },
+      "local": true,
+      "script": "contest_collect.py",
+      "no_agent": false,
+      "model": "fixture",
+      "prompt": "offline fixture"
+    },
+    {
+      "id": "8a9b6741a2a2",
+      "name": "report",
+      "schedule": {
+        "expr": "0 8 * * *"
+      },
+      "local": false,
+      "script": "contest_report_9am.py",
+      "no_agent": true,
+      "model": "fixture",
+      "prompt": "offline fixture"
+    }
+  ]
+}

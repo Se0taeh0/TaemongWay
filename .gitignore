@@ -1,0 +1,17 @@
+# Runtime state, secrets, DBs, caches, venv
+data/
+data_test/
+.venv/
+models/
+bin/
+__pycache__/
+*.py[cod]
+*.db
+*.db-wal
+*.db-shm
+*.sqlite3*
+*.log
+*.env
+.env*
+tmp*/
+

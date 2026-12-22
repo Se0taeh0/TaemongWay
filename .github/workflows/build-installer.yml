@@ -1,0 +1,94 @@
+name: Build TaemongWay Windows Installer
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'setup_wizard/**'
+      - '.github/workflows/build-installer.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: build-windows-installer
+  cancel-in-progress: true
+
+jobs:
+  build-windows-exe:
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Install PyInstaller
+        run: python -m pip install --upgrade pip pyinstaller
+
+      - name: Smoke-test wizard imports on Windows
+        run: |
+          python -c "import sys; sys.path.insert(0, 'setup_wizard'); import tkinter, tkinter.font, webbrowser, windows_setup, wizard_gui, wizard_bridge, wizard_windows, wizard_remote, wizard_en, wizard_ui; print('windows imports ok')"
+
+      - name: Build TaemongWay-Setup.exe
+        run: |
+          python -m PyInstaller --onefile --windowed --clean --noconfirm `
+            --name TaemongWay-Setup `
+            --paths setup_wizard `
+            --hidden-import tkinter.font `
+            --hidden-import webbrowser `
+            --hidden-import wizard_gui `
+            --hidden-import wizard_bridge `
+            --hidden-import wizard_windows `
+            --hidden-import wizard_remote `
+            --hidden-import wizard_en `
+            --hidden-import wizard_ui `
+            setup_wizard/windows_setup.py
+          $exe = Get-Item dist\TaemongWay-Setup.exe
+          Write-Host "Built: $($exe.FullName) ($([math]::Round($exe.Length / 1MB, 2)) MB)"
+          if ($exe.Length -lt 5MB) { throw "Built exe unexpectedly small: $($exe.Length) bytes" }
+
+      - name: Upload build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: TaemongWay-Setup-exe
+          path: dist/TaemongWay-Setup.exe
+
+      - name: Update latest release tag
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git tag -f latest HEAD
+          git push -f origin refs/tags/latest
+
+      - name: Publish Release with TaemongWay-Setup.exe
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: latest
+          name: TaemongWay Setup (Latest)
+          overwrite_files: true
+          fail_on_unmatched_files: true
+          make_latest: true
+          body: |
+            ## TaemongWay Windows 설치 마법사
+
+            아래 **`TaemongWay-Setup.exe`** 파일을 내려받아 더블클릭하면 바로 설치를 시작할 수 있습니다. (Python 설치 불필요)
+
+            > **안내 (Windows 보안 경고창이 뜰 때)**
+            > 개인 배포 실행 파일이라 처음 실행 시 *"Windows의 PC 보호"* 파란 창이 뜰 수 있습니다. **`추가 정보` → `실행`**을 누르시면 정상 실행됩니다.
+
+            ### 사전 준비물
+            1. **텔레그램 계정 + `@BotFather` 봇 토큰** (마법사 안의 `봇파더 열기` 버튼으로 바로 만들 수 있습니다)
+            2. **사용할 AI 계정 최소 1개** (ChatGPT/Codex, Claude, Google 중 선택 — 마법사 안에서 로그인 가능)
+            3. *(24시간 서버 모드 선택 시)* 우분투 서버 IP와 **SSH 접속 키 파일(`.key`/`.pem`)**
+
+            ### 주제별 토픽방(그룹방) 연결 방법
+            - 설치 후 텔레그램 그룹방(토픽 활성화)에 봇을 **관리자**로 초대하고, 아무 방에서나 **`@봇이름 안녕`**처럼 한 번만 부르면 해당 그룹의 모든 토픽방이 자동 연결·맥락 공유됩니다.
+          files: dist/TaemongWay-Setup.exe

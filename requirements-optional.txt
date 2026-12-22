@@ -1,0 +1,10 @@
+# Optional features:
+# - Voice message transcription (local STT): faster-whisper
+# - Voice replies (TTS): edge-tts
+# - Headless browser automation (/open, /click): playwright
+# - Optional websocket integrations: websockets
+faster-whisper>=1.0.0
+edge-tts>=6.1.0
+playwright>=1.45.0
+websockets>=12.0
+
