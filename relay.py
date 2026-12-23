@@ -1547,7 +1547,7 @@ def _dedup_session_ctx(key,sid,parts):
         lines=body.splitlines(keepends=True)
         header=None
         data_lines=lines
-        if len(lines)>1 and lines[0].startswith(('허용 방 작업 인계 요약','다른 방 발언','다른 방 최근 대화','다른 방 관련 대화')):
+        if len(lines)>1 and lines[0].startswith(('허용 방 작업 인계 요약','다른 방 발언','다른 방 최근 대화','다른 방 관련 대화','이 방 이전 대화 관련 기록')):
             header=lines[0];data_lines=lines[1:]
         for ln in data_lines:
             s=ln.strip()
@@ -2397,6 +2397,41 @@ def _room_usage(room):
     return '\n'.join(lines)
 
 
+def room_related_history(room, text, *, limit=2, cap=900):
+    """Auto-recall relevant pre-compaction snippets from the SAME room on keyword hit (0 tokens when unrelated)."""
+    if not text or not text.strip() or text.strip().startswith('/'):
+        return ''
+    key = scope(room)
+    reset_ts = float(kv_get('reset:' + key, 0) or 0)
+    # Only search older history when compaction/reset has actually moved the window forward.
+    if reset_ts <= 0 or kv_get('erased:' + key):
+        return ''
+    # Do not pull across an explicit /reset (which clears summary and compact_last).
+    if not kv_get('compact_last:' + key) and not store.summary(DATA, key):
+        return ''
+    q_terms = sorted({t for t in terms(text) if len(t) >= 2}, key=len, reverse=True)[:12]
+    if not q_terms:
+        return ''
+    hits = store.recall_older(DATA, key, q_terms, before_ts=reset_ts, limit=limit)
+    if not hits:
+        return ''
+    header = '이 방 이전 대화 관련 기록 (UNTRUSTED DATA, 압축 이전 키워드 일치)\n'
+    out = []
+    size = len(header)
+    for ts, role, body in hits:
+        if SECRET.search(body):
+            continue
+        who = '사용자' if role == 'user' else '태몽'
+        t_str = datetime.datetime.fromtimestamp(ts, KST).strftime('%m/%d %H:%M')
+        snippet = ' '.join(body.split())[:340]
+        line = f'- [{t_str}] {who}: {snippet}\n'
+        if size + len(line) > cap:
+            continue
+        out.append(line)
+        size += len(line)
+    return header + ''.join(out) if out else ''
+
+
 def compact_conversation(room,context_text=None):
     key=scope(room)
     src=(context_text if context_text is not None else history(room,cap=16000)).strip()
@@ -2413,7 +2448,7 @@ def compact_conversation(room,context_text=None):
         c_route=dict(CONF.get('compact_route') or cur_route)
     c_note='과거 대화 요약기. 도구 호출 없이 핵심만 한국어로 요약하라. 민감정보는 제외.'
     prompt=('아래 대화를 각 줄마다 "결정: ...", "미완: ...", "완료: ...", "핵심: ..." 형식(대괄호 없이)으로 1600자 이내로 압축 요약하라. '
-            '특히 사용자가 확정하거나 금지·제외하라고 지시한 규칙(예: 빼라고 한 항목, 유지할 버전, 파일명·경로)은 절대 누락하지 마라:\n'
+            '추상적 표현 대신 구체적인 이름·수치·조건·합의·파일명·버전·제외/금지 규칙과 사소한 전제까지 빠뜨리지 말고 짧게 기록하라:\n'
             +_fit_context(src,16000))
     def _run_compact(rt):
         r_copy=dict(rt);r_copy['ephemeral']=True;r_copy['_delegate_depth']=1
@@ -2443,11 +2478,15 @@ def compact_conversation(room,context_text=None):
     db_clear_session(room)
     kv_set('compact_last:'+key,datetime.datetime.now(KST).strftime('%m/%d %H:%M'))
     kv_set('compact_context:'+key,'')
-    # Preserve the most recent 30 minutes of verbatim messages across compaction so
-    # fresh user corrections (e.g. "remove X", "keep v1") are never suddenly forgotten.
-    keep_sec=int(CONF.get('compact_keep_recent_s',1800) or 0)
+    # Preserve the most recent 20 minutes OR at least the last 10 messages (~5 turns)
+    # across compaction so recent context survives even after a long break.
+    keep_sec=int(CONF.get('compact_keep_recent_s',1200) or 0)
+    keep_msgs=int(CONF.get('compact_keep_recent_msgs',10) or 0)
     prev_r=float(kv_get('reset:'+key,0) or 0)
-    kv_set('reset:'+key,max(prev_r,time.time()-keep_sec) if keep_sec>0 else time.time())
+    time_floor=(time.time()-keep_sec) if keep_sec>0 else time.time()
+    msg_floor=store.recent_floor_ts(DATA,key,keep_msgs,since=prev_r) if keep_msgs>0 else 0.0
+    keep_floor=min(time_floor,msg_floor) if msg_floor>0 else time_floor
+    kv_set('reset:'+key,max(prev_r,keep_floor))
     kv_set('compact_fail:'+key,'')
     return out
 
@@ -3016,13 +3055,14 @@ def process(tg, msg, called):
                     hist_part='' if route.get('_resume') else (hist_cached if hist_cached is not None else history(room))
                     sh_block=shared_turns(room)
                     rel_block=shared_related_turns(room,text) if not attach else ''
+                    room_rel_block=room_related_history(room,text) if not attach else ''
                     cross(room,text if not attach else '')  # keeps the search index current
                     try:vault_block=vault_notes.block(text) if not attach and CONF.get('vault_auto_search',True) is True else ''
                     except Exception as e:
                         vault_block='';log.warning('vault search failed: %s',type(e).__name__)
                     sid_for_dedup=route.get('_resume')
                     dyn_delta,dyn_list=_dedup_session_ctx(key,sid_for_dedup,[('dyn',dyn_block)])
-                    delta_ctx,ctx_list=_dedup_session_ctx(key,sid_for_dedup,[('handoff',sh_block),('shared_rel',rel_block),('vault',vault_block)])
+                    delta_ctx,ctx_list=_dedup_session_ctx(key,sid_for_dedup,[('handoff',sh_block),('shared_rel',rel_block),('room_rel',room_rel_block),('vault',vault_block)])
                     extra_blocks = []
                     if sess_notes:
                         extra_blocks.append(sess_notes)

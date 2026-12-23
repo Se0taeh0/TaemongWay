@@ -185,6 +185,51 @@ def search(root,room,query='',limit=40,since=0,until=1e15):
          (room,since,until,query,lim)).fetchall()
 
 
+def recent_floor_ts(root, room, keep_messages=10, since=0):
+    """Return the timestamp of the N-th most recent message in room (>= since),
+    so compaction preserves at least the last few turns even after a long pause."""
+    n = max(1, min(40, int(keep_messages)))
+    db = _cached_db(root)
+    rows = db.execute(
+        'SELECT ts FROM history WHERE room=? AND ts>=? ORDER BY ts DESC, seq DESC LIMIT ?',
+        (room, float(since or 0), n),
+    ).fetchall()
+    return float(rows[-1][0]) if rows else 0.0
+
+
+def recall_older(root, room, keywords, *, before_ts, max_age_s=604800, limit=2, scan_limit=240):
+    """Fast local keyword search over compacted/older messages in the SAME room."""
+    if not keywords or not before_ts or before_ts <= 0:
+        return []
+    kw = [k for k in keywords if len(k) >= 2]
+    if not kw:
+        return []
+    db = _cached_db(root)
+    cutoff = max(0.0, float(before_ts) - float(max_age_s))
+    rows = db.execute(
+        'SELECT ts, role, body FROM history WHERE room=? AND ts>=? AND ts<? ORDER BY ts DESC, seq DESC LIMIT ?',
+        (room, cutoff, float(before_ts), int(scan_limit)),
+    ).fetchall()
+    if not rows:
+        return []
+    scored = []
+    for ts, role, body in rows:
+        if not body or body.startswith('/'):
+            continue
+        low = body.casefold()
+        matched = [k for k in kw if k in low]
+        if not matched:
+            continue
+        # Require either 2+ distinct matched keywords or 1 specific keyword of length >= 3
+        if len(matched) < 2 and max(len(k) for k in matched) < 3:
+            continue
+        scored.append((len(matched), max(len(k) for k in matched), float(ts), role, body))
+    if not scored:
+        return []
+    scored.sort(key=lambda x: (x[0], x[1], x[2]), reverse=True)
+    return [(ts, role, body) for _, _, ts, role, body in scored[:limit]]
+
+
 def summary(root,key,value=None):
     db = _cached_db(root)
     if value is not None:

@@ -823,3 +823,29 @@ class GatewayOptimizations(unittest.TestCase):
             batch = [{'update_id': 1, 'message': {'text': raw}}]
             r._ko_cmd_alias(batch)
             self.assertEqual(batch[0]['message']['text'], exp, raw)
+
+    def test_same_room_precompaction_keyword_recall_and_min_recent_turns(self):
+        import time
+        room = '-2:545'
+        key = r.scope(room)
+        now = time.time()
+        # Insert 12 older messages from 2 hours ago (well outside 20-min window)
+        db = r.store.connect(r.DATA)
+        with db:
+            r.store.insert(db, key, 'user', '그때 파란색 텀블러는 3층 사물함에 넣어뒀어', now - 7200, 'old-1')
+            r.store.insert(db, key, 'assistant', '파란색 텀블러 3층 사물함 위치 기억했어.', now - 7190, 'old-2')
+            for i in range(10):
+                r.store.insert(db, key, 'user' if i % 2 == 0 else 'assistant', f'최근 대화 {i}', now - 3600 + i * 10, f'rec-{i}')
+        # Compact with a 20-min window: even though all messages are >=1h old, min 6 recent msgs MUST survive!
+        with patch.dict(r.CONF, compact_keep_recent_s=1200, compact_keep_recent_msgs=6, compact_route={'engine': 'claude', 'model': 'sonnet'}), \
+             patch.object(r, 'run_claude', return_value='핵심: 최근 대화 요약'):
+            r.compact_conversation(room)
+        hist_after = r.history(room)
+        self.assertIn('최근 대화 9', hist_after)
+        self.assertIn('최근 대화 4', hist_after)
+        self.assertNotIn('파란색 텀블러', hist_after)
+        # Asking an unrelated question triggers ZERO pre-compaction recall (0 extra tokens!)
+        self.assertEqual(r.room_related_history(room, '오늘 점심 뭐 먹을까'), '')
+        # Mentioning '텀블러' automatically recalls the pre-compaction snippet from the SAME room!
+        recalled = r.room_related_history(room, '아까 내 텀블러 어디 뒀더라?')
+        self.assertIn('3층 사물함', recalled)
