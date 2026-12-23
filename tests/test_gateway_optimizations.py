@@ -266,19 +266,21 @@ class GatewayOptimizations(unittest.TestCase):
     def test_background_subagents_ratio_and_nonblocking_chat(self):
         import threading
         # 1. Exact Gemini-priority allocation ratios: 1->1:0, 2->1:1, 3->2:1, 4->2:2, 5->3:2
-        for n, exp_g, exp_c in ((1, 1, 0), (2, 1, 1), (3, 2, 1), (4, 2, 2), (5, 3, 2)):
-            plan = r.subagents.allocate(n)
-            self.assertEqual(len(plan), n)
-            self.assertEqual(sum(1 for e, _ in plan if e == 'agy'), exp_g, n)
-            self.assertEqual(sum(1 for e, _ in plan if e == 'codex'), exp_c, n)
-            self.assertEqual(plan[0][0], 'agy')
-            self.assertIn('helium', plan[0][1])
-            if exp_c:
-                self.assertEqual(plan[1], ('codex', 'gpt-6.2-sol'))
-        # Sequential single spawns alternate Gemini -> GPT -> Gemini
-        self.assertEqual(r.subagents.allocate(1, {'agy': 0, 'codex': 0})[0][0], 'agy')
-        self.assertEqual(r.subagents.allocate(1, {'agy': 1, 'codex': 0})[0][0], 'codex')
-        self.assertEqual(r.subagents.allocate(1, {'agy': 1, 'codex': 1})[0][0], 'agy')
+        dual_conf = {'choices': [{'engine': 'agy', 'model': 'gemini-helium-medium'}, {'engine': 'codex', 'model': 'gpt-6.2-sol'}]}
+        with patch.dict(r.CONF, dual_conf):
+            for n, exp_g, exp_c in ((1, 1, 0), (2, 1, 1), (3, 2, 1), (4, 2, 2), (5, 3, 2)):
+                plan = r.subagents.allocate(n)
+                self.assertEqual(len(plan), n)
+                self.assertEqual(sum(1 for e, _ in plan if e == 'agy'), exp_g, n)
+                self.assertEqual(sum(1 for e, _ in plan if e == 'codex'), exp_c, n)
+                self.assertEqual(plan[0][0], 'agy')
+                self.assertIn('helium', plan[0][1])
+                if exp_c:
+                    self.assertEqual(plan[1], ('codex', 'gpt-6.2-sol'))
+            # Sequential single spawns alternate Gemini -> GPT -> Gemini
+            self.assertEqual(r.subagents.allocate(1, {'agy': 0, 'codex': 0})[0][0], 'agy')
+            self.assertEqual(r.subagents.allocate(1, {'agy': 1, 'codex': 0})[0][0], 'codex')
+            self.assertEqual(r.subagents.allocate(1, {'agy': 1, 'codex': 1})[0][0], 'agy')
 
         # 2. Tool parser accepts tasks array and single content
         parsed_batch = r.parse_tool_call(json.dumps({
@@ -335,7 +337,8 @@ class GatewayOptimizations(unittest.TestCase):
             return '응 지금 바로 대화 잘 돼!'
 
         try:
-            with patch.object(r, 'run_claude', side_effect=fake_main_claude), \
+            with patch.dict(r.CONF, dual_conf), \
+                 patch.object(r, 'run_claude', side_effect=fake_main_claude), \
                  patch.object(r, 'run_agy', side_effect=fake_worker('agy')), \
                  patch.object(r, 'run_codex', side_effect=fake_worker('codex')):
                 # Turn 1 spawns 3 background workers and returns immediately
@@ -689,7 +692,9 @@ class GatewayOptimizations(unittest.TestCase):
             return {'ok': True, 'result': {'message_id': 900 + len(uploaded)}}
 
         t = Telegram()
-        with patch.object(r, 'run_agy', return_value=report_b2), \
+        dual_conf = {'choices': [{'engine': 'agy', 'model': 'gemini-helium-medium'}, {'engine': 'codex', 'model': 'gpt-6.2-sol'}]}
+        with patch.dict(r.CONF, dual_conf), \
+             patch.object(r, 'run_agy', return_value=report_b2), \
              patch.object(r, '_upload_artifact', side_effect=fake_upload):
             r.subagents.spawn(t, room, {'engine': 'claude', 'model': 'sonnet'}, name='클립 검수', content='검수해줘')
             deadline = time.monotonic() + 5.0
@@ -707,7 +712,8 @@ class GatewayOptimizations(unittest.TestCase):
                 return {'ok': True, 'result': {'message_id': 999}}
 
         rtg = DummyRealTG()
-        with patch.object(r, 'run_agy', return_value=report_b2), \
+        with patch.dict(r.CONF, dual_conf), \
+             patch.object(r, 'run_agy', return_value=report_b2), \
              patch.object(r, 'run_codex', return_value=report_b2):
             r.subagents.spawn(rtg, room, {'engine': 'claude', 'model': 'sonnet'}, name='클립 큐 검수', content='검수해줘')
             deadline = time.monotonic() + 5.0
@@ -722,7 +728,8 @@ class GatewayOptimizations(unittest.TestCase):
         (out_dir / 'frame_001.png').write_bytes(png_bytes)  # temp frame -> skipped
         (out_dir / 'best_jump.png').write_bytes(png_bytes)  # real output -> attached
         uploaded2 = []
-        with patch.object(r, 'run_agy', return_value='완성본을 `fix07_jump/`에 저장했어.'), \
+        with patch.dict(r.CONF, dual_conf), \
+             patch.object(r, 'run_agy', return_value='완성본을 `fix07_jump/`에 저장했어.'), \
              patch.object(r, 'run_codex', return_value='완성본을 `fix07_jump/`에 저장했어.'), \
              patch.object(r, '_upload_artifact', side_effect=lambda tg, p, c, th, d=None: (uploaded2.append(p.name), {'ok': True, 'result': {'message_id': 950}})[1]):
             r.subagents.spawn(t, room, {'engine': 'claude', 'model': 'sonnet'}, name='점프 수정', content='수정해줘')
@@ -774,3 +781,21 @@ class GatewayOptimizations(unittest.TestCase):
         self.assertIn('빠른 응답 대화', seen_prompts[1][1])
         # Drained once delivered
         self.assertEqual(r.drain_session_notes(key), '')
+
+    def test_subagent_allocation_respects_configured_engines(self):
+        # Claude-only vanilla user must allocate strictly to claude (never missing agy/codex)
+        with patch.dict(r.CONF, {'default': {'engine': 'claude', 'model': 'sonnet'},
+                                 'choices': [{'engine': 'claude', 'model': 'sonnet'}],
+                                 'subagent_models': {}}):
+            self.assertEqual(r.subagents.allocate(3), [('claude', 'sonnet')] * 3)
+        # Codex-only user allocates strictly to codex using their configured model
+        with patch.dict(r.CONF, {'default': {'engine': 'codex', 'model': 'gpt-5'},
+                                 'choices': [{'engine': 'codex', 'model': 'gpt-5'}],
+                                 'subagent_models': {}}):
+            self.assertEqual(r.subagents.allocate(2), [('codex', 'gpt-5')] * 2)
+        # Dual agy+codex user keeps Gemini-priority alternating ratio
+        with patch.dict(r.CONF, {'default': {'engine': 'codex', 'model': 'gpt-6.3-astra'},
+                                 'choices': [{'engine': 'codex', 'model': 'gpt-6.3-astra'},
+                                             {'engine': 'agy', 'model': 'gemini-4-neon-medium'}],
+                                 'subagent_models': {'agy': 'gemini-helium-medium', 'codex': 'gpt-6.2-sol'}}):
+            self.assertEqual([e for e, _ in r.subagents.allocate(3)], ['agy', 'codex', 'agy'])

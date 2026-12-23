@@ -29,11 +29,75 @@ def init(relay):
     r = relay
 
 
+def _available_engines():
+    """Return configured engines in priority order, preserving Gemini-priority when available."""
+    if not r or not isinstance(getattr(r, 'CONF', None), dict):
+        return ['agy', 'codex']
+    conf = r.CONF
+    configured = set()
+    dflt = conf.get('default')
+    if isinstance(dflt, dict) and dflt.get('engine'):
+        configured.add(str(dflt['engine']))
+    for ch in (conf.get('choices') or ()):
+        if isinstance(ch, dict) and ch.get('engine'):
+            configured.add(str(ch['engine']))
+    for eng in (conf.get('subagent_models') or {}):
+        if eng:
+            configured.add(str(eng))
+    known = [e for e in ('agy', 'codex', 'claude') if e in configured]
+    if not known:
+        return ['agy', 'codex']
+    # Preserve Gemini-priority alternating with Codex whenever both are configured.
+    if 'agy' in known and 'codex' in known:
+        return ['agy', 'codex']
+    return known
+
+
+def _failover_engines():
+    if not r or not isinstance(getattr(r, 'CONF', None), dict):
+        return ('codex', 'agy', 'claude')
+    conf = r.CONF
+    configured = set()
+    dflt = conf.get('default')
+    if isinstance(dflt, dict) and dflt.get('engine'):
+        configured.add(str(dflt['engine']))
+    for ch in (conf.get('choices') or ()):
+        if isinstance(ch, dict) and ch.get('engine'):
+            configured.add(str(ch['engine']))
+    for eng in (conf.get('subagent_models') or {}):
+        if eng:
+            configured.add(str(eng))
+    ordered = tuple(e for e in ('codex', 'agy', 'claude') if e in configured)
+    return ordered or ('codex', 'agy', 'claude')
+
+
 def model_for(engine):
     cfg = (r.CONF.get('subagent_models') or {}) if r else {}
     mod = cfg.get(engine)
     if isinstance(mod, str) and mod.strip():
         return mod.strip()
+    if r and isinstance(getattr(r, 'CONF', None), dict):
+        conf = r.CONF
+        cands = []
+        for ch in (conf.get('choices') or ()):
+            if isinstance(ch, dict) and ch.get('engine') == engine and ch.get('model'):
+                cands.append(str(ch['model']).strip())
+        dflt = conf.get('default')
+        if isinstance(dflt, dict) and dflt.get('engine') == engine and dflt.get('model'):
+            cands.append(str(dflt['model']).strip())
+        cands = [m for m in dict.fromkeys(cands) if m]
+        if cands:
+            if engine == 'claude':
+                for pref in ('sonnet', 'haiku'):
+                    hit = next((m for m in cands if pref in m.lower()), None)
+                    if hit:
+                        return hit
+            if engine == 'agy':
+                for pref in ('helium', 'medium', 'low'):
+                    hit = next((m for m in cands if pref in m.lower()), None)
+                    if hit:
+                        return hit
+            return cands[0]
     return DEFAULT_MODELS[engine]
 
 
@@ -93,26 +157,25 @@ def _fmt_dur(seconds):
 
 
 def allocate(count, active_counts=None):
-    """Allocate engines with Gemini priority:
-    1 -> G1, 2 -> G1:C1, 3 -> G2:C1, 4 -> G2:C2, 5 -> G3:C2, ...
-    For a single task (count == 1), balances against currently active room subagents
-    with Gemini winning ties.
-    """
+    """Allocate configured engines cleanly (Gemini-priority alternating with Codex when both exist;
+    single-engine setups use their configured engine directly without failing on missing CLIs)."""
     n = max(1, min(MAX_BATCH, int(count)))
+    pool = _available_engines()
+    if len(pool) == 1:
+        eng = pool[0]
+        return [(eng, model_for(eng))] * n
     if n == 1 and isinstance(active_counts, dict):
-        g = int(active_counts.get('agy', 0))
-        c = int(active_counts.get('codex', 0))
-        eng = 'agy' if g <= c else 'codex'
+        eng = min(pool, key=lambda e: int(active_counts.get(e, 0)))
         return [(eng, model_for(eng))]
     plan = []
     for i in range(n):
-        eng = 'agy' if (i % 2 == 0) else 'codex'
+        eng = pool[i % len(pool)]
         plan.append((eng, model_for(eng)))
     return plan
 
 
 def _active_counts(scope):
-    counts = {'agy': 0, 'codex': 0}
+    counts = {e: 0 for e in _available_engines()}
     with _lock:
         for info in _jobs.values():
             if info['scope'] == scope and info['state'] == 'running':
@@ -485,8 +548,9 @@ def _run_worker(tg, room, scope, info, prompt_body, batch_total, batch_idx):
                 return
             eng, mod = info['engine'], info['model']
             if _is_cooled(eng):
-                alt0 = 'codex' if eng == 'agy' else 'agy'
-                if not _is_cooled(alt0):
+                pool = _available_engines()
+                alt0 = next((cand for cand in pool if cand != eng and not _is_cooled(cand)), None)
+                if alt0:
                     eng, mod = alt0, model_for(alt0)
                     info['engine'], info['model'] = eng, mod
             tried = set()
@@ -543,9 +607,10 @@ def _run_worker(tg, room, scope, info, prompt_body, batch_total, batch_idx):
                     break
                 except (r.RateLimitError, r.AuthError) as exc:
                     _mark_cooldown(eng, str(exc))
-                    nxt = next((cand for cand in ('codex', 'agy', 'claude') if cand not in tried and not _is_cooled(cand)), None)
+                    fb_pool = _failover_engines()
+                    nxt = next((cand for cand in fb_pool if cand not in tried and not _is_cooled(cand)), None)
                     if nxt is None:
-                        nxt = next((cand for cand in ('codex', 'agy', 'claude') if cand not in tried), None)
+                        nxt = next((cand for cand in fb_pool if cand not in tried), None)
                     if nxt is None:
                         raise
                     eng, mod = nxt, model_for(nxt)
@@ -677,9 +742,11 @@ def spawn(tg, room, route, *, name='', content='', tasks=None):
         )
         info['thread'] = th
         th.start()
-    g_n = sum(1 for e, _ in plan if e == 'agy')
-    c_n = sum(1 for e, _ in plan if e == 'codex')
-    ratio_txt = f'제미나이 {g_n}' + (f' · 지피티 {c_n}' if c_n else '')
+    counts_by = {}
+    for e, _ in plan:
+        counts_by[e] = counts_by.get(e, 0) + 1
+    names_map = {'agy': '제미나이', 'codex': '지피티', 'claude': '클로드'}
+    ratio_txt = ' · '.join(f"{names_map.get(e, e)} {cnt}" for e, cnt in counts_by.items())
     return (
         f"[백그라운드 서브에이전트 {batch_total}개 시작됨 ({ratio_txt})]\n"
         + '\n'.join(started_lines)
