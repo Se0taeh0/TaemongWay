@@ -3699,11 +3699,47 @@ def _wait_drain(timeout=None):
 
 
 
-KO_CMD_ALIASES = {'/ㅜㄷㅈ': '/new', '/ㅕㄴㅁㅎㄷ': '/usage'}
+_KO_CHO = ('r','R','s','e','E','f','a','q','Q','t','T','d','w','W','c','z','x','v','g')
+_KO_JUNG = ('k','o','i','O','j','p','u','P','h','hk','ho','hl','y','n','nj','np','nl','b','m','ml','l')
+_KO_JONG = ('','r','R','rt','s','sw','sg','e','f','fr','fa','fq','ft','fx','fv','fg','a','q','qt','t','T','d','w','c','z','x','v','g')
+_KO_JAMO = {
+    'ㄱ':'r','ㄲ':'R','ㄳ':'rt','ㄴ':'s','ㄵ':'sw','ㄶ':'sg','ㄷ':'e','ㄸ':'E','ㄹ':'f',
+    'ㄺ':'fr','ㄻ':'fa','ㄼ':'fq','ㄽ':'ft','ㄾ':'fx','ㄿ':'fv','ㅀ':'fg','ㅁ':'a','ㅂ':'q',
+    'ㅃ':'Q','ㅄ':'qt','ㅅ':'t','ㅆ':'T','ㅇ':'d','ㅈ':'w','ㅉ':'W','ㅊ':'c','ㅋ':'z',
+    'ㅌ':'x','ㅍ':'v','ㅎ':'g','ㅏ':'k','ㅐ':'o','ㅑ':'i','ㅒ':'O','ㅓ':'j','ㅔ':'p',
+    'ㅕ':'u','ㅖ':'P','ㅗ':'h','ㅘ':'hk','ㅙ':'ho','ㅚ':'hl','ㅛ':'y','ㅜ':'n','ㅝ':'nj',
+    'ㅞ':'np','ㅟ':'nl','ㅠ':'b','ㅡ':'m','ㅢ':'ml','ㅣ':'l',
+}
+_KO_KNOWN_CMDS = frozenset({
+    '/new', '/usage', '/model', '/stop', '/cancel', '/status', '/jobs', '/bg',
+    '/reset', '/compact', '/reasoning', '/help', '/claude', '/gpt', '/gemini',
+    '/steer', '/share', '/grant', '/grants', '/memory', '/teach', '/common',
+    '/search', '/mode', '/account', '/update', '/erase', '/callonly',
+    '/gmail', '/notion', '/open', '/click', '/vault',
+})
+
+
+def _ko_2bul_to_ascii(text):
+    out = []
+    has_ko = False
+    for ch in text:
+        code = ord(ch)
+        if 0xAC00 <= code <= 0xD7A3:
+            has_ko = True
+            idx = code - 0xAC00
+            out.append(_KO_CHO[idx // 588])
+            out.append(_KO_JUNG[(idx % 588) // 28])
+            out.append(_KO_JONG[idx % 28])
+        elif ch in _KO_JAMO:
+            has_ko = True
+            out.append(_KO_JAMO[ch])
+        else:
+            out.append(ch)
+    return (''.join(out), has_ko)
 
 
 def _ko_cmd_alias(batch):
-    # Korean-keyboard typos of commands (e.g. /ㅜㄷㅈ = /new) are rewritten before any handler sees them.
+    # Rewrite any 2-bulsik Korean-keyboard slash command typo (e.g. /ㅜㄷㅈ -> /new, /ㅡㅐㅇ디 -> /model).
     for u in batch or ():
         if not isinstance(u, dict):
             continue
@@ -3711,13 +3747,16 @@ def _ko_cmd_alias(batch):
             m = u.get(k)
             if not isinstance(m, dict) or not isinstance(m.get('text'), str):
                 continue
-            t = m['text']
-            s = t.lstrip()
-            head = s.split(None, 1)[0] if s else ''
+            s = m['text'].lstrip()
+            if not s.startswith('/'):
+                continue
+            head = s.split(None, 1)[0]
             base, at, bot = head.partition('@')
-            new = KO_CMD_ALIASES.get(base)
-            if new:
-                m['text'] = new + at + bot + s[len(head):]
+            conv, has_ko = _ko_2bul_to_ascii(base[1:])
+            if has_ko:
+                cand = '/' + conv.lower()
+                if cand in _KO_KNOWN_CMDS:
+                    m['text'] = cand + at + bot + s[len(head):]
     return batch
 
 

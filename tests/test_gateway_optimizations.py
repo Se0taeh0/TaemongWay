@@ -799,3 +799,27 @@ class GatewayOptimizations(unittest.TestCase):
                                              {'engine': 'agy', 'model': 'gemini-4-neon-medium'}],
                                  'subagent_models': {'agy': 'gemini-helium-medium', 'codex': 'gpt-6.2-sol'}}):
             self.assertEqual([e for e, _ in r.subagents.allocate(3)], ['agy', 'codex', 'agy'])
+
+    def test_korean_2bulsik_slash_command_aliases(self):
+        cases = [
+            ('/ㅜㄷㅈ', '/new'),
+            ('/ㅕㄴㅁㅎㄷ', '/usage'),
+            ('/ㅡㅐㅇ디', '/model'),
+            ('/ㅡㅐㅇ디@mybot', '/model@mybot'),
+            ('/ㄴ새ㅔ', '/stop'),
+            ('/ㄴㅅㅐㅔ', '/stop'),
+            ('/ㅠㅎ stop all', '/bg stop all'),
+            ('/ㄴㅅㅁ션', '/status'),
+            ('/ㅓㅐㅠㄴ', '/jobs'),
+            ('/ㄱㄷㄴㄷㅅ', '/reset'),
+            ('/ㅊㅐㅡㅔㅁㅊㅅ', '/compact'),
+            ('/ㅗ디ㅔ', '/help'),
+            ('/ㅊㅣ며ㅇㄷ', '/claude'),
+            ('/ㅎㅔㅅ', '/gpt'),
+            ('/ㅎㄷㅡㅑㅜㅑ', '/gemini'),
+            ('/안녕', '/안녕'),  # unknown command must stay untouched
+        ]
+        for raw, exp in cases:
+            batch = [{'update_id': 1, 'message': {'text': raw}}]
+            r._ko_cmd_alias(batch)
+            self.assertEqual(batch[0]['message']['text'], exp, raw)
