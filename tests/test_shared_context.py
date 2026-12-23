@@ -41,6 +41,22 @@ class SharedContext(unittest.TestCase):
         fresh=r._dedup_session_ctx(key,sid,[('handoff',r.shared_turns('-2:7002'))])[0]
         self.assertIn('새질문',fresh);self.assertNotIn('질문4',fresh)
 
+    def test_multi_room_diversity_and_keyword_related_turns(self):
+        # Room 7001 talked about 공동저자 earlier, then Slack later;
+        # Room 7004 sent 4 rapid messages afterwards.
+        self.put(7001, '이 논문 몇 저자야?', '총 8명 중 4저자(공동저자)야.', 'agy')
+        self.put(7001, '슬랙 읽음 표시가 안돼', '브라우저 사이트 데이터를 지워봐.', 'agy')
+        for i in range(4):
+            self.put(7004, f'터틀봇 배터리 질문 {i}', f'배터리 분리 답변 {i}', 'codex')
+        # 1. recent_turns MUST include BOTH 7004 and 7001 (one chatty room cannot crowd out others)
+        recent = r.shared_turns('-2:7002')
+        self.assertIn('7004', recent)
+        self.assertIn('7001', recent)
+        # 2. related_turns MUST surface 7001's earlier '공동저자' turn when asked in 7002!
+        rel = r.shared_related_turns('-2:7002', '따로 공동저자 안한거면 알고 한 거 아님?')
+        self.assertIn('4저자(공동저자)', rel)
+        self.assertFalse(r.shared_related_turns('-2:7001', '따로 공동저자 안한거면 알고 한 거 아님?'))
+
     def owner_files(self):
         root=r.DATA/'assets'/('global:owner-'+r.OWNER)
         for rel,text in (('memories/SOUL.md','soul'),('skills/guide/SKILL.md','---\nname: guide\n---\n긴 안내')):

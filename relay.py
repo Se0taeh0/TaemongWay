@@ -1115,6 +1115,10 @@ def shared_turns(room):
     return handoff_store.recent_turns(sys.modules[__name__],room)
 
 
+def shared_related_turns(room,query):
+    return handoff_store.related_turns(sys.modules[__name__],room,query)
+
+
 def search_shared(room,query):
     return handoff_store.search(sys.modules[__name__],room,query)
 
@@ -3008,13 +3012,14 @@ def process(tg, msg, called):
                     sess_notes = drain_session_notes(key)
                     hist_part='' if route.get('_resume') else (hist_cached if hist_cached is not None else history(room))
                     sh_block=shared_turns(room)
+                    rel_block=shared_related_turns(room,text) if not attach else ''
                     cross(room,text if not attach else '')  # keeps the search index current
                     try:vault_block=vault_notes.block(text) if not attach and CONF.get('vault_auto_search',True) is True else ''
                     except Exception as e:
                         vault_block='';log.warning('vault search failed: %s',type(e).__name__)
                     sid_for_dedup=route.get('_resume')
                     dyn_delta,dyn_list=_dedup_session_ctx(key,sid_for_dedup,[('dyn',dyn_block)])
-                    delta_ctx,ctx_list=_dedup_session_ctx(key,sid_for_dedup,[('handoff',sh_block),('vault',vault_block)])
+                    delta_ctx,ctx_list=_dedup_session_ctx(key,sid_for_dedup,[('handoff',sh_block),('shared_rel',rel_block),('vault',vault_block)])
                     extra_blocks = []
                     if sess_notes:
                         extra_blocks.append(sess_notes)
