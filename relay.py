@@ -330,7 +330,7 @@ def system_note(chat_id, thread_id, route, room_mode=None, allow_media=None, aut
         if room_mode=='chat':
             return note + " 기억:[REMEMBER:키|내용] 도구(JSON1개):recall,remember"
         if room_mode in ('auto','develop','verify','research') and int(CONF.get('input_chars',16000))>=1024:
-            note += " [효율] 조회는 묶고 변경 범위부터 검증하며 긴 작업 전엔 1문장 예고. 동일 실패 재시도는 최대 3회(회당 10~15초) 후 진단·우회, 대안 없으면 즉시 보고. 긴 대기 루프 금지."
+            note += " [효율] 조회는 묶고 중복 위임 금지, 변경 범위부터 검증하며 긴 작업 전엔 1문장 예고. 동일 실패 재시도는 최대 3회(회당 10~15초) 후 진단·우회, 대안 없으면 즉시 보고. 긴 대기 루프 금지."
             if route.get('engine')=='codex' and not route.get('_delegate_depth'):
                 note += " 병렬 하위 에이전트는 사용자가 명시 요청할 때만 Codex 자체 기능으로 요청한 수만큼 배정해라."
         allowed = control.TOOLS.get(room_mode, set())
