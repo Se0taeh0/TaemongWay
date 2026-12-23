@@ -72,7 +72,9 @@ def claude_result(p, model):
 
 
 def work_dir(room, route):
-    if (route.get('scheduled') or route.get('_delegate_depth') or route.get('ephemeral_guest')
+    if (route.get('scheduled')
+            or (route.get('_delegate_depth') and not route.get('_bg_subagent'))
+            or route.get('ephemeral_guest')
             or route.get('_grant_level') in (r.room_access.CHAT, r.room_access.WORK)):
         return r.workspace(room)
     if r.CONF.get('work_root'):
@@ -104,10 +106,11 @@ def run_claude(room, prompt, route, note, on_chunk=None):
             if Path(p).is_file() and Path(p).resolve().is_relative_to(r.workspace(room)) and Path(p).stat().st_size <= 3500000]
     fmt = ['--input-format', 'stream-json', '--output-format', 'stream-json', '--verbose'] if imgs else ['--output-format', 'stream-json', '--verbose']
     nh = route.get('_base_note_hash') or hashlib.sha256(note.encode()).hexdigest()[:16]
+    persist_note = '_lane' in route and not route.get('ephemeral') and not route.get('_bg_subagent')
     is_resume = bool(route.get('_resume'))
     same_note = bool(is_resume and r.kv_get('notehash:' + r.scope(room)) == nh and not route.get('_dyn_note_changed'))
     snap = [] if (not is_resume or same_note) else ['--system-prompt-snapshot', 'off']
-    if not is_resume or not same_note:
+    if persist_note and (not is_resume or not same_note):
         r.kv_set('notehash:' + r.scope(room), nh)
     cb = on_chunk if on_chunk is not None else getattr(r.meter, 'on_chunk', None)
     allow_mcp = (r.CONF.get('claude_allow_mcp', True) is not False
@@ -135,7 +138,11 @@ def run_claude(room, prompt, route, note, on_chunk=None):
         stdin_data = json.dumps({'type': 'user', 'message': {'role': 'user', 'content': blocks}}) + '\n'
     else:
         stdin_data = prompt
-    run_kw = dict(input=stdin_data, capture_output=True, text=True, timeout=r.RUN_TIMEOUT, cwd=str(cwd), env=r.claude_env(room))
+    c_env = dict(r.claude_env(room))
+    if route.get('_bg_subagent'):
+        c_env['TAEMONG_BG_SUBAGENT'] = '1'
+    run_to = float(route.get('_timeout_s') or r.RUN_TIMEOUT)
+    run_kw = dict(input=stdin_data, capture_output=True, text=True, timeout=run_to, cwd=str(cwd), env=c_env)
     if cb is not None:
         run_kw['on_chunk'] = cb
     p = r.control.run(cmd, **run_kw)
@@ -279,7 +286,8 @@ def run_codex(room, prompt, route, note, on_chunk=None):
         cmd = ['codex', 'exec', *common, '-C', str(cwd), '-']
     try:
         cb = on_chunk if on_chunk is not None else getattr(r.meter, 'on_chunk', None)
-        run_kw = dict(input=full, capture_output=True, text=True, timeout=r.RUN_TIMEOUT, cwd=str(cwd), env=r._codex_env(room))
+        run_to = float(route.get('_timeout_s') or r.RUN_TIMEOUT)
+        run_kw = dict(input=full, capture_output=True, text=True, timeout=run_to, cwd=str(cwd), env=r._codex_env(room))
         if cb is not None:
             run_kw['on_chunk'] = cb
         started_at = r.time.time()

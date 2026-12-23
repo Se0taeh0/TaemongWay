@@ -631,12 +631,13 @@ def run_agy(room, prompt, route, note, on_chunk=None):
                         live_turns = 1
                     elif p is not None and got_ok:
                         _kill_proc_bg(s_proc)
-        elif warm_enabled and not sid:
+        elif warm_enabled and not sid and not route.get('_bg_subagent'):
             p = r._agy_run_warm(warm_key, agy_bin, full, r.RUN_TIMEOUT, cb)
             if p is not None and not route.get('_fast_chat'):
                 consumed_cold_pool = True
         if p is None:
-            run_kw = dict(input='', capture_output=True, text=True, timeout=r.RUN_TIMEOUT, cwd=str(cwd), env=env)
+            run_to = float(route.get('_timeout_s') or r.RUN_TIMEOUT)
+            run_kw = dict(input='', capture_output=True, text=True, timeout=run_to, cwd=str(cwd), env=env)
             if cb is not None:
                 run_kw['on_chunk'] = cb
             p = r.control.run(cmd, **run_kw)
@@ -655,6 +656,8 @@ def run_agy(room, prompt, route, note, on_chunk=None):
             raise RuntimeError(f'agy 실패 (exit {p.returncode}): {combined[-300:]}')
         res_text = ''
         parts_buf = []
+        last_parts_buf = []
+        last_resp_idx = None
         res_sid = None
         final_usage = None
         step_usage = None
@@ -696,10 +699,21 @@ def run_agy(room, prompt, route, note, on_chunk=None):
                     res_sid = su['conversation_id']
                 if isinstance(su.get('usage'), dict):
                     step_usage = su['usage']
-                if su.get('step_type') == 'agent_response' and su.get('state') == 'DONE':
-                    response_steps.append(su.get('usage'))
-                if su.get('step_type') == 'agent_response' and isinstance(su.get('text_delta'), str):
-                    parts_buf.append(su['text_delta'])
+                if su.get('tool_name'):
+                    if parts_buf:
+                        last_parts_buf = list(parts_buf)
+                        parts_buf.clear()
+                if su.get('step_type') == 'agent_response':
+                    sidx = su.get('step_index')
+                    if sidx is not None and sidx != last_resp_idx:
+                        if parts_buf:
+                            last_parts_buf = list(parts_buf)
+                            parts_buf.clear()
+                        last_resp_idx = sidx
+                    if su.get('state') == 'DONE':
+                        response_steps.append(su.get('usage'))
+                    if isinstance(su.get('text_delta'), str):
+                        parts_buf.append(su['text_delta'])
             if isinstance(obj.get('usage'), dict):
                 final_usage = obj['usage']
             elif isinstance(obj.get('message'), dict) and isinstance(obj['message'].get('usage'), dict):
@@ -728,8 +742,10 @@ def run_agy(room, prompt, route, note, on_chunk=None):
                 if step_size == r._context_size(norm_u):
                     size = step_size
             r.measure('agy', model, norm_u, context_size=size)
-        if not res_text and parts_buf:
+        if route.get('_bg_subagent') and parts_buf:
             res_text = ''.join(parts_buf).strip()
+        if not res_text and (parts_buf or last_parts_buf):
+            res_text = ''.join(parts_buf or last_parts_buf).strip()
         if not res_text and raw_out and not raw_out.startswith('{'):
             res_text = raw_out
         if not res_text and (denied or 'auto-denied' in raw_err):
@@ -750,6 +766,14 @@ def run_agy(room, prompt, route, note, on_chunk=None):
                 'note_hash': note_hash, 'ts': r.time.monotonic(), 'turns': live_turns, 'usage': norm_store,
             })
             live_proc = None
+        # Strip CLI-only '다음에 하실 일' footer if an agy session leaks it into Telegram.
+        stripped = re.sub(
+            r'(?:\n+[ \t]*---+[ \t]*)?\n+[ \t]*(?:#{1,4}[ \t]*)?(?:\*\*)?다음에 하실 일(?:\*\*)?[ \t]*\n[\s\S]{0,400}\Z',
+            '',
+            res_text,
+        ).strip()
+        if stripped:
+            res_text = stripped
         return res_text
     finally:
         r.meter.turn_base_usage = None

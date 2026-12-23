@@ -6,6 +6,7 @@ import mimetypes
 import re
 import select
 import ssl
+import subprocess
 import tempfile
 import threading
 import urllib.error
@@ -143,7 +144,7 @@ class TG:
                     else:
                         self._release(conn)
                     return json.loads(raw or b'{}')
-                except (http.client.RemoteDisconnected, http.client.BadStatusLine, ConnectionResetError, BrokenPipeError) as exc:
+                except (http.client.RemoteDisconnected, http.client.BadStatusLine, ConnectionResetError, BrokenPipeError, TimeoutError) as exc:
                     try:
                         conn.close()
                     except Exception:
@@ -169,15 +170,19 @@ class TG:
         return self.upload('sendMediaGroup', None, None, _files=files, chat_id=chat,
                            message_thread_id=topic, media=json.dumps(media))
 
-    def upload(self, method, field, path, *, _data=None, _files=None, **params):
+    def upload(self, method, field, path, *, _data=None, _files=None, _thumbnail=None, **params):
         b = uuid.uuid4().hex
         body = b''
         for k, v in params.items():
             if v is None:
                 continue
             body += f'--{b}\r\nContent-Disposition: form-data; name="{k}"\r\n\r\n{v}\r\n'.encode()
-        for i, (p, data) in enumerate(_files or [(path, _data)]):
-            key = f'pic{i}' if _files else field
+        files = [(f'pic{i}', p, data) for i, (p, data) in enumerate(_files)] if _files else [
+            (field, path, _data)
+        ]
+        if _thumbnail is not None:
+            files.append(('thumbnail', 'thumbnail.jpg', _thumbnail))
+        for key, p, data in files:
             fn = re.sub(r'[\r\n"\\]', '_', Path(p).name)
             ctype = mimetypes.guess_type(fn)[0] or 'application/octet-stream'
             body += (
@@ -334,6 +339,8 @@ def _draft_interval(chat, base_s):
     with _active_streams_lock:
         active = max(1, _active_streams.get(chat, 1))
     if chat < 0:
+        # Supergroups share ~20 send/edit calls per 60s across all topics.
+        # Reserve the last ~4 slots so finalize() never hits 429, and scale pace when multiple topics stream together.
         scaled = base_s * min(active, 4) if active > 1 else base_s
         if n >= 16:
             return None
@@ -425,7 +432,54 @@ def _validate_artifact_safe(path):
         except UnicodeDecodeError:
             return raw
     return raw
-    return raw
+
+
+def _video_meta(path):
+    """Read the dimensions and duration for sendVideo."""
+    try:
+        out = subprocess.run(['ffprobe', '-v', 'error', '-select_streams', 'v:0',
+                              '-show_entries', 'stream=width,height:format=duration',
+                              '-of', 'json', str(path)], capture_output=True, text=True, timeout=15).stdout
+        d = json.loads(out or '{}')
+        st = (d.get('streams') or [{}])[0]
+        meta = {'supports_streaming': 'true'}
+        if st.get('width') and st.get('height'):
+            meta['width'], meta['height'] = int(st['width']), int(st['height'])
+        dur = (d.get('format') or {}).get('duration')
+        if dur:
+            meta['duration'] = int(round(float(dur)))
+        return meta
+    except Exception:
+        return {}
+
+
+def _video_upload_options(path):
+    options = _video_meta(path)
+    try:
+        thumbnail = subprocess.run([
+            'ffmpeg', '-v', 'error', '-nostdin', '-i', str(path), '-map', '0:v:0',
+            '-frames:v', '1', '-vf',
+            "scale='max(1,trunc(320*min(dar,1)))':'max(1,trunc(320/max(dar,1)))',setsar=1",
+            '-c:v', 'mjpeg', '-q:v', '5', '-f', 'image2pipe', 'pipe:1',
+        ], capture_output=True, check=True, timeout=15).stdout
+    except (OSError, subprocess.SubprocessError):
+        return options
+    if 0 < len(thumbnail) < 200_000:
+        options['_thumbnail'] = thumbnail
+    return options
+
+
+def _upload_video(tg, path, **params):
+    data = params.get('_data')
+    if data is None:
+        options = _video_upload_options(path)
+    else:
+        # The delivery queue retains the original filename and bytes, but no source path.
+        with tempfile.NamedTemporaryFile(suffix='.mp4') as video:
+            video.write(data)
+            video.flush()
+            options = _video_upload_options(video.name)
+    return tg.upload('sendVideo', 'video', path, **params, **options)
 
 
 def _upload_artifact(tg, path, chat_id, thread_id, data=None):
@@ -436,17 +490,23 @@ def _upload_artifact(tg, path, chat_id, thread_id, data=None):
         method, field = {'.mp3': ('sendAudio', 'audio'), '.m4a': ('sendAudio', 'audio'), '.ogg': ('sendVoice', 'voice')}.get(path.suffix.lower(), ('sendDocument', 'document'))
         return tg.upload(method, field, path, **params)
     if path.suffix.lower() in ('.png', '.jpg', '.jpeg', '.webp', '.mp4'):
-        method, field = ('sendVideo', 'video') if path.suffix.lower() == '.mp4' else ('sendPhoto', 'photo')
-        try:
-            result = tg.upload(method, field, path, **params)
-        except urllib.error.HTTPError as exc:
-            if exc.code != 400:
-                raise
-        else:
-            if result.get('ok') or result.get('error_code') == 429:
-                return result
-            if result.get('error_code') != 400:
-                raise RuntimeError('artifact upload failed')
+        is_video = path.suffix.lower() == '.mp4'
+        size_b = len(data) if data is not None else (path.stat().st_size if path.is_file() else 0)
+        # Telegram sendPhoto rejects images over 10MB; send oversized images directly as documents.
+        if is_video or size_b <= 9_500_000:
+            try:
+                if is_video:
+                    result = _upload_video(tg, path, **params)
+                else:
+                    result = tg.upload('sendPhoto', 'photo', path, **params)
+            except urllib.error.HTTPError as exc:
+                if exc.code not in (400, 413):
+                    raise
+            else:
+                if result.get('ok') or result.get('error_code') == 429:
+                    return result
+                if result.get('error_code') not in (400, 413):
+                    raise RuntimeError('artifact upload failed')
     return tg.upload('sendDocument', 'document', path, **params)
 
 
@@ -476,10 +536,17 @@ def send_reply(tg, chat_id, thread_id, reply_to, text):
                 continue
             except Exception:
                 r.log.warning('voice conversion failed')
-        method, field = (('sendPhoto', 'photo') if ext in ('.png', '.jpg', '.jpeg', '.webp') else
-                         ('sendVideo', 'video') if ext == '.mp4' else ('sendDocument', 'document'))
+        params = dict(chat_id=chat_id, message_thread_id=thread_id)
+        if data is not None:
+            params['_data'] = data
         try:
-            if not tg.upload(method, field, p, chat_id=chat_id, message_thread_id=thread_id, **({'_data': data} if data is not None else {})).get('ok'):
+            if ext == '.mp4':
+                result = _upload_video(tg, p, **params)
+            else:
+                method, field = (('sendPhoto', 'photo') if ext in ('.png', '.jpg', '.jpeg', '.webp')
+                                 else ('sendDocument', 'document'))
+                result = tg.upload(method, field, p, **params)
+            if not result.get('ok'):
                 raise RuntimeError()
         except Exception as e:
             r.log.warning('upload fail %s', type(e).__name__)
@@ -548,13 +615,14 @@ def register_bot_commands(tg):
         {'command': 'compact', 'description': '대화 요약 압축'},
         {'command': 'usage', 'description': '토큰·구독 한도 확인'},
         {'command': 'status', 'description': '현재 방·작업 상태'},
+        {'command': 'bg', 'description': '백그라운드 서브에이전트 확인·중단'},
         {'command': 'stop', 'description': '실행 중인 작업 중단'},
         {'command': 'grant', 'description': '방 권한 부여·회수 (답장/ID)'},
         {'command': 'grants', 'description': '이 방 권한 목록'},
         {'command': 'share', 'description': '이 토픽방 대화 공유 켜기·끄기'},
         {'command': 'memory', 'description': '저장된 기억 보기·삭제·추가'},
         {'command': 'update', 'description': '최신 버전 업데이트 및 안전 재시작'},
-        {'command': 'restart', 'description': 'TaemongWay 안전 재시작'},
+        {'command': 'restart', 'description': 'Taemong-gateway 안전 재시작'},
         {'command': 'help', 'description': '명령어 도움말'},
     ]
     try:

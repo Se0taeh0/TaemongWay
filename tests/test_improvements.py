@@ -9,6 +9,8 @@ import tempfile
 import threading
 import time
 import unittest
+from email import policy
+from email.parser import BytesParser
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
@@ -171,10 +173,52 @@ class Improvements(unittest.TestCase):
                 self.assertEqual(process.call_args.args[1]['text'],expected)
 
     def test_mp4_upload(self):
-        tg=Mock()
-        tg.upload.return_value={'ok':True}
-        r._upload_artifact(tg,Path('clip.mp4'),1,2,b'clip')
-        self.assertEqual(tg.upload.call_args.args[:2],('sendVideo','video'))
+        tg = Mock()
+        tg.upload.return_value = {'ok': True}
+        with patch('core.tg_client.subprocess.run', side_effect=FileNotFoundError):
+            r._upload_artifact(tg, Path('clip.mp4'), 1, 2, b'clip')
+        tg.upload.assert_called_once_with(
+            'sendVideo', 'video', Path('clip.mp4'), chat_id=1, message_thread_id=2, _data=b'clip',
+        )
+
+    def test_portrait_video_multipart(self):
+        data = b'portrait video bytes'
+        thumbnail = b'\xff\xd8thumbnail bytes\xff\xd9'
+        response = Mock()
+        response.read.return_value = b'{"ok":true}'
+
+        def media_tool(args, **kwargs):
+            if args[0] == 'ffprobe':
+                self.assertEqual(Path(args[-1]).read_bytes(), data)
+                return SimpleNamespace(stdout='{"streams":[{"width":576,"height":1024}],"format":{"duration":"59.5"}}')
+            self.assertEqual(args[0], 'ffmpeg')
+            self.assertEqual(Path(args[args.index('-i') + 1]).read_bytes(), data)
+            return SimpleNamespace(stdout=thumbnail)
+
+        with tempfile.TemporaryDirectory() as folder:
+            clip = Path(folder) / 'portrait.mp4'
+            clip.write_bytes(data)
+            tg = r.TG('fixture')
+            with (
+                patch('core.tg_client.subprocess.run', side_effect=media_tool),
+                patch.object(r.urllib.request, 'urlopen') as urlopen,
+                patch.object(r, 'workspace', return_value=clip.parent),
+            ):
+                urlopen.return_value.__enter__.return_value = response
+                r._upload_artifact(tg, Path(clip.name), 1, 2, data)
+                r.send_reply(tg, 1, 2, None, f'MEDIA:{clip}')
+
+            self.assertEqual(urlopen.call_count, 2)
+            for call in urlopen.call_args_list:
+                req = call.args[0]
+                self.assertTrue(req.full_url.endswith('/sendVideo'))
+                header = f'Content-Type: {req.get_header("Content-type")}\r\n\r\n'.encode()
+                message = BytesParser(policy=policy.default).parsebytes(header + req.data)
+                parts = {part.get_param('name', header='Content-Disposition'): part for part in message.iter_parts()}
+                for name, value in {'width': '576', 'height': '1024', 'duration': '60',
+                                    'supports_streaming': 'true', 'message_thread_id': '2'}.items():
+                    self.assertEqual(parts[name].get_content().strip(), value)
+                self.assertEqual(parts['video'].get_payload(decode=True), data)
 
     def test_redaction_context(self):
         for text in ('Bearer 인증 방식', '비밀번호: 변경 방법', '비밀번호: 재설정 절차',

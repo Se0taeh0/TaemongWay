@@ -21,7 +21,8 @@ You only need **any one** of the following CLIs installed and signed in on your 
 ## Key Features
 
 - **Multi-Engine Switching & Rate-Limit Failover**: Works with 1 CLI out of the box. When 2+ CLIs (or A/B accounts) are configured, switch per room via `/model` and automatically fail over on rate limits using synced remaining quota, configured usage limits, cooldowns, and observed latency.
-- **Topic-Isolated Sessions & Workspaces**: Every Telegram forum topic gets its own persistent conversation history, memory, skills, model selection, and isolated file workspace (`core/edits.py`).
+- **Non-Blocking Background Subagents (`/bg`)**: Long tasks (1+ min coding, research, media generation) run asynchronously in the background (up to 1 hour, automatic engine balancing, concise completion reports, and automatic media upload) so your main chat stays responsive.
+- **Topic-Isolated Sessions & Workspaces**: Every Telegram forum topic gets its own persistent conversation history, memory, skills, model selection, and isolated file workspace (`core/edits.py`), with 30-minute recent verbatim preservation across compaction and seamless in-session continuity for scheduled reports and subagent results.
 - **Cross-Room Memory & Search**: SQLite (WAL) history + FTS5 cross-room handoff ledger (`core/handoff_store.py`) + Korean-aware TF-IDF recall (`core/memory_rank.py`) + automatic turn compaction.
 - **Permission & Guest Isolation**:
   - Owner private rooms vs. shared/guest rooms (`guest_chat`) strictly separated.

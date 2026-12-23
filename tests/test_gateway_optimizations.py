@@ -115,24 +115,296 @@ class GatewayOptimizations(unittest.TestCase):
         self.assertEqual(edited, [(777, '최종 답변 내용입니다 충분히 긴 문장')])
         self.assertEqual(deleted, [])
 
-    def test_draft_streamer_deletes_inflight_send_when_tool_starts(self):
+    def test_draft_streamer_seals_inflight_send_when_tool_starts_and_deletes_unsafe(self):
         import time
         from work_card import DraftStreamer
-        sent, deleted = [], []
+        sent, edited, deleted = [], [], []
         def slow_send(txt):
             time.sleep(0.08)
             sent.append(txt)
             return 888
-        ds = DraftStreamer(slow_send, lambda m, t: True, deleted.append, throttle_s=0.0, min_chars=5, async_flush=True)
-        ds.feed({'type': 'stream_event', 'event': {'delta': {'text': '첫 실행은 내가 명령을 잘못 넣어서'}}})
+        def edit(mid, txt):
+            edited.append((mid, txt))
+            return True
+        ds = DraftStreamer(slow_send, edit, deleted.append, throttle_s=0.0, min_chars=5, async_flush=True)
+        ds.feed({'type': 'stream_event', 'event': {'delta': {'text': '지금 서버 상태 확인해볼게.'}}})
         time.sleep(0.01)
-        # Tool starts while initial send_fn is still in flight
+        # Tool starts while initial send_fn is still in flight -> seal cleanly, do NOT delete
         ds.feed({'type': 'stream_event', 'event': {'type': 'content_block_start', 'content_block': {'type': 'tool_use'}}})
-        time.sleep(0.12)
+        time.sleep(0.14)
         self.assertEqual(len(sent), 1)
-        self.assertEqual(deleted, [888])
+        self.assertEqual(edited, [(888, '지금 서버 상태 확인해볼게.')])
+        self.assertEqual(deleted, [])
         self.assertIsNone(ds.mid)
         ds.abort()
+
+        # Unsafe text (secret / relay_tool) MUST still be deleted when tool starts
+        u_sent, u_del = [], []
+        ds_u = DraftStreamer(
+            lambda t: (u_sent.append(t), 889)[1],
+            lambda m, t: True,
+            u_del.append,
+            is_unsafe_fn=lambda s: 'SECRET_VAL' in s,
+            throttle_s=0.0,
+            min_chars=5,
+            async_flush=False,
+        )
+        ds_u.feed({'type': 'stream_event', 'event': {'delta': {'text': '일단 시작할게'}}})
+        self.assertEqual(ds_u.mid, 889)
+        ds_u.feed({'type': 'stream_event', 'event': {'delta': {'text': ' SECRET_VAL'}}})
+        ds_u.feed({'type': 'stream_event', 'event': {'type': 'content_block_start', 'content_block': {'type': 'tool_use'}}})
+        self.assertEqual(u_del, [889])
+        self.assertIsNone(ds_u.mid)
+
+    def test_draft_streamer_preserves_intermediate_and_abort_keep_partial(self):
+        from work_card import DraftStreamer, ProgressMessages
+        sent, edited, deleted = [], [], []
+        next_mid = [100]
+        def send_fn(txt):
+            next_mid[0] += 1
+            sent.append((next_mid[0], txt))
+            return next_mid[0]
+        def edit_fn(mid, txt):
+            edited.append((mid, txt))
+            return True
+        ds = DraftStreamer(send_fn, edit_fn, deleted.append, throttle_s=10.0, min_chars=5, async_flush=False)
+        # Round 1: text before tool -> sealed in place (no ' ▍'), mid detached
+        ds.feed({'type': 'stream_event', 'event': {'delta': {'text': '1번 컷 확인 끝났어.'}}})
+        self.assertEqual(sent[0], (101, '1번 컷 확인 끝났어. ▍'))
+        ds.feed({'type': 'stream_event', 'event': {'type': 'content_block_start', 'content_block': {'type': 'tool_use'}}})
+        self.assertEqual(edited, [(101, '1번 컷 확인 끝났어.')])
+        self.assertEqual(deleted, [])
+        self.assertIsNone(ds.mid)
+        # Round 2: streamed text then aborted with keep_partial=True -> sealed, NOT deleted
+        ds.feed({'type': 'stream_event', 'event': {'delta': {'text': '서버 접속은 지금 되는 상태야.'}}})
+        self.assertEqual(ds.mid, 102)
+        ds.abort(keep_partial=True)
+        self.assertEqual(edited[-1], (102, '서버 접속은 지금 되는 상태야.'))
+        self.assertEqual(deleted, [])
+
+        # ProgressMessages must handle assistant+tool_use without TypeError
+        pm_sent = []
+        pm = ProgressMessages(lambda txt: (pm_sent.append(txt), 1)[1])
+        pm.feed({'type': 'assistant', 'message': {'content': [
+            {'type': 'text', 'text': '상태 확인 중이야.'},
+            {'type': 'tool_use', 'id': 't1', 'name': 'Bash', 'input': {'command': 'ls'}},
+        ]}})
+        self.assertEqual(pm_sent, ['상태 확인 중이야.'])
+
+    def test_guard_blocks_run_in_background_and_child_drains_detached_grandchild(self):
+        p = cli('core/guard.py', str(root / 'missing'), '-2:520',
+                stdin=json.dumps({'tool_name': 'Bash', 'tool_input': {'command': 'echo hi', 'run_in_background': True}}))
+        self.assertEqual(p.returncode, 0, p.stderr)
+        out = json.loads(p.stdout)['hookSpecificOutput']
+        self.assertEqual(out['permissionDecision'], 'deny')
+        self.assertIn('run_in_background', out['permissionDecisionReason'])
+
+        # control.child must return promptly even if a detached grandchild keeps stdout open
+        import time
+        j = r.control.Job(('pipe-drain', 1))
+        chunks_seen = []
+        t0 = time.monotonic()
+        cp = r.control.child(
+            j,
+            ['/usr/bin/python3', '-I', '-B', '-c',
+             'import subprocess, sys; subprocess.Popen(["/usr/bin/python3", "-I", "-B", "-c", "import time; time.sleep(5)"]); print("done-parent", flush=True)'],
+            input='',
+            capture_output=True,
+            text=True,
+            timeout=4,
+            on_chunk=chunks_seen.append,
+        )
+        elapsed = time.monotonic() - t0
+        self.assertEqual(cp.returncode, 0)
+        self.assertIn('done-parent', cp.stdout)
+        self.assertLess(elapsed, 2.5)
+
+    def test_forwarded_messages_never_stop_or_spam_steer_and_coalesce(self):
+        import threading
+        sc = r.scope('-2:521')
+        started = threading.Event()
+        release = threading.Event()
+        prompts = []
+        def fake_claude(room, prompt, route, note):
+            prompts.append(prompt)
+            if len(prompts) == 1:
+                started.set()
+                release.wait(3)
+                return '첫 작업 완료'
+            return '전달 묶음 답변'
+        base_uid = int(r.kv_get('offset', 9000)) + 10
+        r.enqueue([{'update_id': base_uid, 'message': dict(msg('이거 좀 봐', 521), message_id=1001)}])
+        t = Telegram()
+        th = threading.Thread(target=lambda: r.dispatch_one(t, cb=0))
+        with patch.object(r, 'run_claude', side_effect=fake_claude), patch.object(r, 'run_codex', side_effect=fake_claude):
+            th.start()
+            self.assertTrue(started.wait(2.0))
+            # Forward 3 messages including /stop@test_bot while task #1 is running
+            fwd_origin = {'type': 'user', 'sender_user': {'first_name': '사용자'}, 'date': 1700000000}
+            fwd_updates = [
+                {'update_id': base_uid + 1, 'message': dict(msg('지금 서버 접속되나요?', 521), message_id=1002, forward_origin=fwd_origin)},
+                {'update_id': base_uid + 2, 'message': dict(msg('/stop@test_bot', 521), message_id=1003, forward_origin=fwd_origin)},
+                {'update_id': base_uid + 3, 'message': dict(msg('왜 말을 삭제해?', 521), message_id=1004, forward_origin=fwd_origin)},
+            ]
+            r.enqueue(fwd_updates)
+            # None of the forwarded messages may route to cb=2 fast lane
+            self.assertFalse(r.dispatch_one(t, cb=2))
+            self.assertFalse(r.control.active[(sc, 1)].stop.is_set())
+            release.set()
+            th.join(3.0)
+            self.assertFalse(th.is_alive())
+            # All 3 forwarded messages coalesce into ONE single turn!
+            self.assertTrue(r.dispatch_one(t, cb=0))
+            self.assertFalse(r.dispatch_one(t, cb=0))
+        self.assertEqual(len(prompts), 2)
+        self.assertIn('전달된 메시지 3건', prompts[1])
+        self.assertIn('원발신: 사용자', prompts[1])
+        self.assertIn('/stop@test_bot', prompts[1])
+        self.assertNotIn(r.control.STEER_ACK, str(t.events))
+        self.assertNotIn('지금 하던 작업을 멈추고 있어요', str(t.events))
+
+    def test_background_subagents_ratio_and_nonblocking_chat(self):
+        import threading
+        # 1. Exact Gemini-priority allocation ratios: 1->1:0, 2->1:1, 3->2:1, 4->2:2, 5->3:2
+        for n, exp_g, exp_c in ((1, 1, 0), (2, 1, 1), (3, 2, 1), (4, 2, 2), (5, 3, 2)):
+            plan = r.subagents.allocate(n)
+            self.assertEqual(len(plan), n)
+            self.assertEqual(sum(1 for e, _ in plan if e == 'agy'), exp_g, n)
+            self.assertEqual(sum(1 for e, _ in plan if e == 'codex'), exp_c, n)
+            self.assertEqual(plan[0][0], 'agy')
+            self.assertIn('helium', plan[0][1])
+            if exp_c:
+                self.assertEqual(plan[1], ('codex', 'gpt-6.2-sol'))
+        # Sequential single spawns alternate Gemini -> GPT -> Gemini
+        self.assertEqual(r.subagents.allocate(1, {'agy': 0, 'codex': 0})[0][0], 'agy')
+        self.assertEqual(r.subagents.allocate(1, {'agy': 1, 'codex': 0})[0][0], 'codex')
+        self.assertEqual(r.subagents.allocate(1, {'agy': 1, 'codex': 1})[0][0], 'agy')
+
+        # 2. Tool parser accepts tasks array and single content
+        parsed_batch = r.parse_tool_call(json.dumps({
+            'relay_tool': 'bg_spawn',
+            'name': '병렬 조사',
+            'tasks': [
+                {'name': '항목1', 'content': '조사 1'},
+                {'name': '항목2', 'content': '조사 2'},
+                {'name': '항목3', 'content': '조사 3'},
+            ],
+        }))
+        self.assertIsNotNone(parsed_batch)
+        self.assertEqual(len(parsed_batch['tasks']), 3)
+        self.assertIsNone(r.parse_tool_call(json.dumps({'relay_tool': 'bg_spawn'})))
+
+        # 3. Security: nested delegate / guest / scheduled blocked
+        for bad_route in ({'_delegate_depth': 1}, {'ephemeral_guest': True}, {'scheduled': True}):
+            res = r.subagents.spawn(self.t, '-2:530', bad_route, name='x', content='y')
+            self.assertIn('[거부]', res)
+
+        # 4. Non-blocking chat while 3 background subagents (2 Gemini Helium, 1 GPT) run in parallel
+        t = Telegram()
+        started_ev = [threading.Event() for _ in range(3)]
+        release = threading.Event()
+        worker_calls = []
+        call_lock = threading.Lock()
+
+        def fake_worker(eng_name):
+            def _fn(room, prompt, route, note):
+                with call_lock:
+                    idx = len(worker_calls)
+                    worker_calls.append((eng_name, route['model'], route.get('_bg_subagent')))
+                if idx < len(started_ev):
+                    started_ev[idx].set()
+                release.wait(4.0)
+                return f'{eng_name} 완료 결과 {idx + 1}'
+            return _fn
+
+        main_turns = []
+        def fake_main_claude(room, prompt, route, note):
+            main_turns.append(prompt)
+            if len(main_turns) == 1:
+                return json.dumps({
+                    'relay_tool': 'bg_spawn',
+                    'name': '동시 조사',
+                    'tasks': [
+                        {'name': '첫번째', 'content': '1번 분석'},
+                        {'name': '두번째', 'content': '2번 분석'},
+                        {'name': '세번째', 'content': '3번 분석'},
+                    ],
+                })
+            if len(main_turns) == 2:
+                return '서브에이전트 3개 시작했어! 편하게 얘기해.'
+            return '응 지금 바로 대화 잘 돼!'
+
+        try:
+            with patch.object(r, 'run_claude', side_effect=fake_main_claude), \
+                 patch.object(r, 'run_agy', side_effect=fake_worker('agy')), \
+                 patch.object(r, 'run_codex', side_effect=fake_worker('codex')):
+                # Turn 1 spawns 3 background workers and returns immediately
+                r.handle(t, msg('이거 3개 서브에이전트로 돌려줘', 531))
+                for ev in started_ev:
+                    self.assertTrue(ev.wait(2.0), 'background worker did not start')
+                self.assertEqual(r.subagents.active_count(r.scope('-2:531')), 3)
+                # /bg reports 3 active subagents
+                bg_txt = r.control.fast('-2:531', '/bg', '', None)
+                self.assertIn('3개', bg_txt)
+                # Turn 2: user chats freely in the SAME room while all 3 subagents are still running!
+                r.handle(t, msg('야 지금 대화 되냐?', 531))
+                self.assertIn('응 지금 바로 대화 잘 돼!', str(t.events))
+                release.set()
+                # Wait for background workers to finish and report
+                for _ in range(80):
+                    if r.subagents.active_count(r.scope('-2:531')) == 0:
+                        break
+                    import time as _t
+                    _t.sleep(0.05)
+                self.assertEqual(r.subagents.active_count(r.scope('-2:531')), 0)
+        finally:
+            release.set()
+            r.subagents.stop_all()
+
+        self.assertEqual(len(worker_calls), 3)
+        self.assertEqual(sum(1 for e, _, _ in worker_calls if e == 'agy'), 2)
+        self.assertEqual(sum(1 for e, _, _ in worker_calls if e == 'codex'), 1)
+        self.assertTrue(all(bg for _, _, bg in worker_calls))
+        self.assertIn('완료! (', str(t.events))
+
+        # 5. Pretty-printed multi-line bg_spawn JSON after preamble parses cleanly
+        multiline_call = (
+            '알겠어, 2개로 나눠서 바로 돌릴게!\n'
+            '{\n'
+            '  "relay_tool": "bg_spawn",\n'
+            '  "name": "멀티라인 테스트",\n'
+            '  "tasks": [\n'
+            '    {"name": "A", "content": "작업 A"},\n'
+            '    {"name": "B", "content": "작업 B"}\n'
+            '  ]\n'
+            '}'
+        )
+        parsed_ml = r.parse_tool_call(multiline_call)
+        self.assertIsNotNone(parsed_ml)
+        self.assertEqual(parsed_ml['relay_tool'], 'bg_spawn')
+        self.assertEqual(len(parsed_ml['tasks']), 2)
+
+        # Leading bare bg_spawn JSON followed by Korean explanation (real 13:16 regression)
+        leading_call = (
+            '{"relay_tool":"bg_spawn","name":"3·10번 그림 재생성","content":"지시 내용"}\n\n'
+            '3·10번 그림 다시 만드는 거 백그라운드로 넘겼어. 끝나면 바로 보고할게.'
+        )
+        parsed_lead = r.parse_tool_call(leading_call)
+        self.assertIsNotNone(parsed_lead)
+        self.assertEqual(parsed_lead['relay_tool'], 'bg_spawn')
+        self.assertEqual(parsed_lead['name'], '3·10번 그림 재생성')
+
+        # Bare bg_spawn JSON surrounded by prose on both sides
+        middle_call = '확인했어.\n{"relay_tool":"bg_spawn","name":"작업","content":"할일"}\n끝나면 알려줄게.'
+        parsed_mid = r.parse_tool_call(middle_call)
+        self.assertIsNotNone(parsed_mid)
+        self.assertEqual(parsed_mid['relay_tool'], 'bg_spawn')
+
+        # 6. Resumed main turn receives completed background subagent digest automatically
+        bg_digest = r.subagents.drain_updates(r.scope('-2:531'))
+        self.assertIn('방금 완료된 백그라운드 서브에이전트 결과', bg_digest)
+        self.assertIn('완료 결과', bg_digest)
+        self.assertEqual(r.subagents.drain_updates(r.scope('-2:531')), '')
 
     def test_draft_streamer_flushes_full_text_on_block_stop_even_within_throttle(self):
         from work_card import DraftStreamer
@@ -240,7 +512,7 @@ class GatewayOptimizations(unittest.TestCase):
             t = Telegram()
             self.assertTrue(r.dispatch_one(t, cb=2))
             self.assertEqual(j.pending_steers, [])
-            self.assertIn('계속 진행 중', t.events[-1][1]['text'])
+            self.assertIn('진행 중이에요', t.events[-1][1]['text'])
         finally:
             r.control.active.pop((sc, 1), None)
 
@@ -254,6 +526,7 @@ class GatewayOptimizations(unittest.TestCase):
             self.assertTrue(r.command(t, '-2:510', '/share on'))
             self.assertTrue(r.sharing('-2:510'))
             self.assertIn('공유를 켰어', t.events[-1][1]['text'])
+        # /update already up-to-date
         cp_url = subprocess.CompletedProcess([], 0, 'https://github.com/example/repo.git\n', '')
         cp_ok = subprocess.CompletedProcess([], 0, '', '')
         cp_zero = subprocess.CompletedProcess([], 0, '0\n', '')
@@ -261,6 +534,7 @@ class GatewayOptimizations(unittest.TestCase):
              patch.object(r.subprocess, 'run', side_effect=[cp_url, cp_ok, cp_zero]):
             self.assertTrue(r.command(t, '-2:510', '/update'))
         self.assertIn('최신 버전', t.events[-1][1]['text'])
+        # /update pulls and schedules safe restart when behind > 0
         cp_one = subprocess.CompletedProcess([], 0, '2\n', '')
         with patch.object(r.Path, 'exists', return_value=True), \
              patch.object(r.subprocess, 'run', side_effect=[cp_url, cp_ok, cp_one, cp_ok]), \
@@ -282,12 +556,13 @@ class GatewayOptimizations(unittest.TestCase):
     def test_parse_trailing_bare_relay_tool_line(self):
         sample = (
             '브라우저 서비스를 다시 켰고, 지금은 정상으로 돌고 있어.\n\n'
-            '{"relay_tool":"web_free","query":"https://studio.typecast.ai"}'
+            '{"relay_tool":"web_free","query":"https://example.org"}'
         )
         self.assertEqual(
             r.parse_tool_call(sample),
-            {'relay_tool': 'web_free', 'query': 'https://studio.typecast.ai'},
+            {'relay_tool': 'web_free', 'query': 'https://example.org'},
         )
+        # Quoted or duplicated tool JSON must still be rejected
         self.assertIsNone(r.parse_tool_call('> 인용\n{"relay_tool":"web_free","query":"https://a.com"}'))
         self.assertIsNone(r.parse_tool_call(
             '{"relay_tool":"web_free","query":"https://a.com"}\n{"relay_tool":"web_free","query":"https://b.com"}'
@@ -379,3 +654,123 @@ class GatewayOptimizations(unittest.TestCase):
         self.assertIn('/grant', t.events[-1][1]['text'])
         r._register_bot_commands(t)
         self.assertTrue(any(m == 'setMyCommands' and any(c['command'] == 'grant' for c in kw['commands']) for m, kw in t.events))
+
+    def test_subagent_media_auto_extraction_siblings_and_reliable_upload(self):
+        import time
+        room = '-2:540'
+        ws = r.workspace(room)
+        clips = ws / 'final' / 'v2' / 'clips_r2'
+        clips.mkdir(parents=True, exist_ok=True)
+        png_bytes = b'\x89PNG\r\n\x1a\n' + b'\x00' * 32 + b'IEND\xaeB`\x82'
+        for name in ('sheet_k08.png', 'sheet_k14.png', 'sheet_k15.png'):
+            (clips / name).write_bytes(png_bytes)
+        (clips / 'k15.mp4').write_bytes(b'\x00\x00\x00\x18ftypmp42' + b'\x00' * 32)
+        spaced = ws / 'my folder'
+        spaced.mkdir(exist_ok=True)
+        (spaced / 'cut 01.png').write_bytes(png_bytes)
+
+        # 1. Exact #B2 repro: backticked abs path + comma-separated sibling filenames,
+        #    while bare filename in prose ('기존에 있던 k15.mp4') must NOT be falsely attached.
+        report_b2 = (
+            '부분 완료 기준으로 검수 끝냈어.\n'
+            '- 15번: 기존에 있던 k15.mp4는 건드리지 않았어.\n'
+            f'확인 시트 경로: `{clips / "sheet_k08.png"}`, `sheet_k14.png`, `sheet_k15.png`\n'
+            f'추가 확인: `{spaced / "cut 01.png"}`'
+        )
+        uploaded = []
+        calls = {'n': 0}
+
+        def fake_upload(tg, p, chat_id, thread_id, data=None):
+            calls['n'] += 1
+            # Simulate transient 429 on first attempt -> must retry and succeed!
+            if calls['n'] == 1:
+                return {'ok': False, 'error_code': 429, 'parameters': {'retry_after': 0.01}}
+            uploaded.append(p.name)
+            return {'ok': True, 'result': {'message_id': 900 + len(uploaded)}}
+
+        t = Telegram()
+        with patch.object(r, 'run_agy', return_value=report_b2), \
+             patch.object(r, '_upload_artifact', side_effect=fake_upload):
+            r.subagents.spawn(t, room, {'engine': 'claude', 'model': 'sonnet'}, name='클립 검수', content='검수해줘')
+            deadline = time.monotonic() + 5.0
+            while r.subagents.active_count(r.scope(room)) > 0 and time.monotonic() < deadline:
+                time.sleep(0.05)
+
+        self.assertEqual(uploaded, ['sheet_k08.png', 'sheet_k14.png', 'sheet_k15.png', 'cut 01.png'])
+        self.assertNotIn('k15.mp4', uploaded)
+
+        # 1b. When running against real TG, media goes into durable media_out queue for album/retry delivery
+        class DummyRealTG(r.TG):
+            def __init__(self):
+                pass
+            def call(self, method, **kw):
+                return {'ok': True, 'result': {'message_id': 999}}
+
+        rtg = DummyRealTG()
+        with patch.object(r, 'run_agy', return_value=report_b2), \
+             patch.object(r, 'run_codex', return_value=report_b2):
+            r.subagents.spawn(rtg, room, {'engine': 'claude', 'model': 'sonnet'}, name='클립 큐 검수', content='검수해줘')
+            deadline = time.monotonic() + 5.0
+            while r.subagents.active_count(r.scope(room)) > 0 and time.monotonic() < deadline:
+                time.sleep(0.05)
+        queued = [row[0] for row in r.DB.execute("SELECT name FROM media_out WHERE state='ready' ORDER BY seq").fetchall()]
+        self.assertEqual(queued, ['sheet_k08.png', 'sheet_k14.png', 'sheet_k15.png', 'cut 01.png'])
+
+        # 2. Directory fallback when subagent writes only a folder name and zero file paths
+        out_dir = ws / 'fix07_jump'
+        out_dir.mkdir(exist_ok=True)
+        (out_dir / 'frame_001.png').write_bytes(png_bytes)  # temp frame -> skipped
+        (out_dir / 'best_jump.png').write_bytes(png_bytes)  # real output -> attached
+        uploaded2 = []
+        with patch.object(r, 'run_agy', return_value='완성본을 `fix07_jump/`에 저장했어.'), \
+             patch.object(r, 'run_codex', return_value='완성본을 `fix07_jump/`에 저장했어.'), \
+             patch.object(r, '_upload_artifact', side_effect=lambda tg, p, c, th, d=None: (uploaded2.append(p.name), {'ok': True, 'result': {'message_id': 950}})[1]):
+            r.subagents.spawn(t, room, {'engine': 'claude', 'model': 'sonnet'}, name='점프 수정', content='수정해줘')
+            deadline = time.monotonic() + 5.0
+            while r.subagents.active_count(r.scope(room)) > 0 and time.monotonic() < deadline:
+                time.sleep(0.05)
+        self.assertEqual(uploaded2, ['best_jump.png'])
+
+        # 3. Link normalization + clean stripping of dangling empty attachment labels
+        norm = r.subagents._normalize_media_links(
+            f'- 첨부: [시트](sandbox:file://{clips / "sheet_k08.png"})\n- 새 그림: [컷]({clips / "sheet_k14.png"})\n본문 유지',
+            ws, (r.HOME, r.Path('/tmp')),
+        )
+        clean_txt, clean_paths = r.relay_media.prepare_partial(norm, ws, r.SECRET, extra_roots=(r.HOME, r.Path('/tmp')), owner_mode=True)
+        self.assertEqual(len(clean_paths), 2)
+        self.assertEqual(clean_txt, '본문 유지')
+
+    def test_in_session_continuity_notes_and_fast_chat_guard(self):
+        # 1. Task confirmation replies must NOT be hijacked by fast_chat
+        for confirm in ('응', '네', '좋아', '오케이', 'ok', '확인', '알겠어'):
+            self.assertIsNone(r._FAST_CHAT_PAT.fullmatch(confirm), confirm)
+        for greeting in ('안녕', '고마워', 'ㅋㅋㅋ', '잘자'):
+            self.assertIsNotNone(r._FAST_CHAT_PAT.fullmatch(greeting), greeting)
+
+        # 2. Out-of-band cron/subagent notes survive in SQLite, are NOT drained by fast_chat,
+        #    and are injected into the next resumed main session turn.
+        room = '-2:541'
+        key = r.scope(room)
+        r.push_session_note(key, '[예약 보고 · report (12/23 08:00)]\n오늘 12/23 마감 — AI 레드팀 챌린지')
+        t = Telegram()
+        seen_prompts = []
+
+        def fake_claude(rm, pr, rt, nt, on_chunk=None):
+            seen_prompts.append((bool(rt.get('_fast_chat')), rt.get('_delta_prompt') or pr))
+            return '확인했어'
+
+        with patch.dict(r.CONF, fast_chat_enabled=True, fast_chat_route={'engine': 'agy', 'model': 'gemini-4-hydrogen-low'}), \
+             patch.object(r, 'run_agy', side_effect=fake_claude), \
+             patch.object(r, 'run_claude', side_effect=fake_claude):
+            # Fast greeting must NOT consume the pending cron report note!
+            r.process(t, msg('안녕', 541), True)
+            # Next real turn MUST receive both the cron report AND the fast-chat note!
+            r.process(t, msg('기간 지난 건 왜 찾는거야?', 541), True)
+        self.assertEqual(len(seen_prompts), 2)
+        self.assertTrue(seen_prompts[0][0])
+        self.assertNotIn('AI 레드팀 챌린지', seen_prompts[0][1])
+        self.assertFalse(seen_prompts[1][0])
+        self.assertIn('AI 레드팀 챌린지', seen_prompts[1][1])
+        self.assertIn('빠른 응답 대화', seen_prompts[1][1])
+        # Drained once delivered
+        self.assertEqual(r.drain_session_notes(key), '')

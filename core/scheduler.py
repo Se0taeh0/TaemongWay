@@ -409,6 +409,14 @@ def run_job(tg, job, now=None):
                 if isinstance(job, Claim):
                     job._delivery_failed = True
                 raise RuntimeError('job delivery failed')
+            try:
+                sc = r.scope(job['room'])
+                label = job.get('name') or key
+                r.store.record(r.DATA, sc, 'assistant', f"[예약 보고 · {label}]\n{result[:3000]}")
+                if hasattr(r, 'push_session_note'):
+                    r.push_session_note(sc, f"[예약 보고 · {label} ({now:%m/%d %H:%M})]\n{result[:1400]}")
+            except Exception:
+                pass
         return result
     finally:
         r.meter.account = None

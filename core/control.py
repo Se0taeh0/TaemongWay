@@ -3,8 +3,9 @@ import os, re, threading, subprocess, time, signal, json, uuid, selectors, codec
 from collections import Counter
 import edits
 
-STEER_ACK='↪️ 현재 실행 방향을 바꿨어요. 수정 사항에 맞춰 조정할게요.'
-FAST={'/stop','/cancel','/steer','/status','/jobs'}
+STEER_ACK='📝 추가 지시를 접수했어요. 현재 작업이 끝나면 바로 이어서 반영할게요. (바로 멈추려면 /stop)'
+LIVE_STEER_ACK='↪️ 현재 실행 방향에 바로 반영했어요.'
+FAST={'/stop','/cancel','/steer','/status','/jobs','/bg'}
 INSTANT_CMDS={'/model','/reasoning','/usage','/help','/grants','/share'}
 _STATUS_CHECK_RE=re.compile(
     r'^(?:지금\s*)?(?:아직\s*)?(?:'
@@ -58,6 +59,9 @@ def init(relay):
     create table if not exists change_log(room text,n integer,seq integer,name text,before blob,after text,summary text,stage text,primary key(room,n,seq));
     ''')
 
+def is_forwarded(msg):
+    return bool(msg and any(msg.get(k) for k in ('forward_origin','forward_date','forward_from','forward_from_chat','forward_sender_name')))
+
 def parse(msg):
     text=(msg.get('text') or msg.get('caption') or '').strip().split(None,1)
     return (text[0].split('@')[0] if text else '',text[1] if len(text)>1 else '')
@@ -90,6 +94,9 @@ def intake(u):
     is_edit=bool(u.get('edited_message') and not u.get('message'))
     msg=u.get('message') or u.get('edited_message') or {};uid=u['update_id']
     if not msg.get('chat') or not (room:=owner(msg)):return
+    if is_forwarded(msg):
+        register(room,uid)
+        return
     op,arg=parse(msg)
     mid=msg.get('message_id')
     if is_edit and op not in FAST and mid is not None:
@@ -141,6 +148,7 @@ def intake(u):
                 event(key,'cancelled')
                 db.execute("update inbound set state='done',payload=null,finished=? where id=?",(time.time(),row[0]))
     elif op in INSTANT_CMDS and not any(msg.get(k) for k in ('photo','document','audio','voice','video')):
+        # Lightweight read-only/picker commands bypass busy chat workers on the cb=2 fast lane.
         db.execute('update inbound set cb=2 where id=?',(uid,))
     else:register(room,uid)
 
@@ -198,10 +206,16 @@ def report(scope,arg):
     for n,state,mode in rows:
         history=jmap.get(n,())
         lines.append(f'#{n} '+(mode+" " if mode else "")+ '→'.join(LABEL[e] for e in reversed(history)))
+    if hasattr(r,'subagents'):
+        bg_n=r.subagents.active_count(scope)
+        if bg_n:
+            lines.append(f'🔄 백그라운드 서브에이전트 {bg_n}개 실행 중 (/bg 로 확인)')
     return '\n'.join(lines)
 
-def fast(room,op,arg,uid,*,tag=''):
+def fast(room,op,arg,uid,*,tag='',_stopped_job=None):
     scope=r.scope(room)
+    if op=='/bg':
+        return r.subagents.handle_command(room,arg)
     if op=='/status':
         chat,tid=map(int,room.split(':'))
         rt=r.route_for(chat,tid)
@@ -216,43 +230,41 @@ def fast(room,op,arg,uid,*,tag=''):
         with lock,db:return head+'\n'+report(scope,arg)
     with lock,db:
         if op=='/jobs':return report(scope,arg)
-        paused=''
-        if op in ('/stop','/cancel'):
-            # Owner stop also halts bot-to-bot replies in this chat for 10 minutes.
-            db.execute("insert or replace into kv values(?,?)",('peer_pause:'+room.split(':')[0],str(time.time()+600)))
-            paused=' · 봇끼리 대화 10분 멈춤'
+        is_stop=op in ('/stop','/cancel')
         if uid is not None:
             row=db.execute('select target from controls where uid=?',(uid,)).fetchone()
             n=row[0] if row else 0
         else:n=target(room,op,arg)
         key=(scope,n)
         row=db.execute('select state,uid from tasks where room=? and n=?',key).fetchone()
-        if uid is not None and row and row[0]=='cancelled' and op in ('/stop','/cancel'):return f'#{n} 취소됨'+paused
-        if not row or row[0] not in LIVE:return ('멈출 작업 없음'+paused) if paused else '대상 없음 · /jobs 에서 번호 확인'
+        if uid is not None and row and row[0]=='cancelled' and is_stop:return '⏹️ 취소했어요.'
+        if not row or row[0] not in LIVE:return '멈출 작업 없음' if is_stop else '대상 없음 · /jobs 에서 번호 확인'
         job=active.get(key)
         if op=='/steer':
             arg=re.sub(r'^#?[0-9]+(?:\s+|$)','',arg).strip()
             if not job or not job.model or job.stop.is_set() or row[0]!='running' or (not tag and arg.startswith('#')) or not arg or len(arg)>2000 or r.redact_chat(arg)!=arg:return '수정 불가 · 실행 중인 텍스트 작업만 가능'
             job.pending_steers.append(f'{tag} {arg}' if tag else arg)
-            return STEER_ACK
+            return LIVE_STEER_ACK if getattr(job,'live_steer',False) else STEER_ACK
         if row[0]=='queued':
             event(key,'cancelled')
             db.execute("update inbound set state='done',payload=null,finished=? where id=?",(time.time(),row[1]))
-            return f'#{n} 대기 취소'+paused
-        if not job:return '대상 없음'+paused
+            return '⏹️ 대기 중이던 작업을 취소했어요.'
+        if not job:return '대상 없음'
         job.pending_steers.clear()
         event(key,'stopping');job.stop.set()
         if job.gate:job.gate.set()
-        return f'#{n} 중단 요청 · 안전 종료 확인 후 처리'+paused
+        if _stopped_job is not None:_stopped_job.append(job)
+        return '⏹️ 지금 하던 작업을 멈추고 있어요…'
 
 class Halt(Exception):pass
 class Uncertain(Exception):pass
 
 class Job:
     def __init__(self,key):
-        self.key=key;self.stop=threading.Event();self.pending_steers=[];self.model=False
+        self.key=key;self.stop=threading.Event();self.pending_steers=[];self.model=False;self.live_steer=False
         self.gate=None;self.effect=False;self.end=None;self.token_exceeded=False;self.stamps={}
         self.started=time.monotonic()
+        self.stop_mid=None;self.stop_finished_text=None;self.stop_notified=False
     def step(self,state):
         with lock,db:
             if self.stop.is_set():raise Halt()
@@ -285,27 +297,8 @@ def _feed_stdin(pipe,data):
 
 def child(j,cmd,*,input,capture_output,text,timeout,on_chunk=None,**kw):
     # Only this worker reaps/signals its own unreaped process-group leader.
-    if on_chunk is None:
-        p=subprocess.Popen(cmd,stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=subprocess.PIPE,text=text,start_new_session=True,**kw)
-        deadline=time.monotonic()+timeout
-        try:
-            while not j.stop.is_set() and time.monotonic()<deadline:
-                try:out,err=p.communicate(input,timeout=.1)
-                except subprocess.TimeoutExpired:input=None;continue
-                return subprocess.CompletedProcess(cmd,p.returncode,out,err)
-            try:os.killpg(p.pid,signal.SIGKILL)
-            except ProcessLookupError:pass
-            p.wait(timeout=2)
-            if p.returncode==-signal.SIGKILL and j.stop.is_set():raise Halt()
-            raise Uncertain()
-        except Halt:raise
-        except Exception:
-            if p.returncode is None:
-                try:os.killpg(p.pid,signal.SIGKILL);p.wait(timeout=2)
-                except Exception:pass
-            raise Uncertain()
-        finally:
-            for stream in (p.stdin,p.stdout,p.stderr):stream.close()
+    # Always use non-blocking pipe drain so a detached grandchild holding stdout/stderr FDs
+    # can never hang the turn after the direct child exits (whether streaming or not).
     raw_in=input.encode() if isinstance(input,str) else (input or b'')
     p=subprocess.Popen(cmd,stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=subprocess.PIPE,text=False,start_new_session=True,**kw)
     writer=threading.Thread(target=_feed_stdin,args=(p.stdin,raw_in),daemon=True);writer.start()
@@ -313,22 +306,30 @@ def child(j,cmd,*,input,capture_output,text,timeout,on_chunk=None,**kw):
     sel.register(p.stdout,selectors.EVENT_READ,'out')
     sel.register(p.stderr,selectors.EVENT_READ,'err')
     bufs={'out':bytearray(),'err':bytearray()}
-    dec=codecs.getincrementaldecoder('utf-8')('replace') if text else None
+    dec=codecs.getincrementaldecoder('utf-8')('replace') if (text and on_chunk is not None) else None
     deadline=time.monotonic()+timeout
+    exited_at=None
     try:
         while sel.get_map() and not j.stop.is_set() and time.monotonic()<deadline:
-            for key,_ in sel.select(timeout=.1):
+            got_data=False
+            for key,_ in sel.select(timeout=.05 if exited_at is not None else .1):
                 try:chunk=os.read(key.fd,65536)
                 except OSError:chunk=b''
                 if not chunk:sel.unregister(key.fileobj);continue
+                got_data=True
                 bufs[key.data].extend(chunk)
-                if key.data=='out':
+                if key.data=='out' and on_chunk is not None:
                     try:
                         piece=dec.decode(chunk) if dec is not None else chunk
                         if piece:on_chunk(piece)
                     except Exception:pass
-        if not sel.get_map() and not j.stop.is_set():
-            if dec is not None:
+            if p.poll() is not None:
+                if exited_at is None:
+                    exited_at=time.monotonic()
+                elif not got_data and (time.monotonic()-exited_at)>=0.25:
+                    break
+        if (not sel.get_map() or p.poll() is not None) and not j.stop.is_set():
+            if dec is not None and on_chunk is not None:
                 try:
                     tail=dec.decode(b'',final=True)
                     if tail:on_chunk(tail)
@@ -368,7 +369,7 @@ def mode(room):
     return 'auto'
 
 def execute(tg,msg,room,j):
-    op,arg=parse(msg);chat,tid=map(int,room.split(':'))
+    op,arg=('','') if is_forwarded(msg) else parse(msg);chat,tid=map(int,room.split(':'))
     def send(text):
         if tg.call('sendMessage',chat_id=chat,message_thread_id=tid or None,text=text,link_preview_options={'is_disabled':True}).get('ok') is not True:raise Uncertain()
     m=mode(room)
@@ -387,7 +388,8 @@ def execute(tg,msg,room,j):
     r.original_handle(tg,msg)
 
 def handle(tg,msg):
-    room=owner(msg);op,arg=parse(msg);uid=getattr(r.meter,'update',None)
+    forwarded=is_forwarded(msg)
+    room=owner(msg);op,arg=('','') if forwarded else parse(msg);uid=getattr(r.meter,'update',None)
     if room and op not in FAST and uid is not None:
         with lock,db:
             crow=db.execute('select target from controls where uid=?',(uid,)).fetchone()
@@ -406,19 +408,25 @@ def handle(tg,msg):
                 chat,tid=map(int,room.split(':'))
                 if ajob and not ajob.stop.is_set():
                     elapsed=_fmt_elapsed(time.monotonic()-getattr(ajob,'started',time.monotonic()))
-                    reply_txt=f'⏳ #{n} 작업 계속 진행 중이에요 · 경과 {elapsed}\n(현재 작업을 건드리지 않았어요. 중단하려면 /stop 을 보내 주세요.)'
+                    reply_txt=f'⏳ 지금 작업 진행 중이에요 ({elapsed} 경과 · 멈추려면 /stop)'
                 else:
-                    reply_txt=f'✅ #{n} 작업은 방금 마무리됐어요.'
-                tg.call('sendMessage',chat_id=chat,message_thread_id=tid or None,text=reply_txt,_to=4)
+                    reply_txt='✅ 방금 작업이 마무리됐어요.'
+                try:
+                    tg.call('sendMessage',chat_id=chat,message_thread_id=tid or None,text=reply_txt,_to=15)
+                except Exception as exc:
+                    r.log.warning('status check reply failed %s',type(exc).__name__)
                 return
             tag='(수정된 메시지)' if msg.get('_edited') else '(추가 지시)'
             result=fast(room,'/steer',f'#{n} {new_txt}',uid,tag=tag)
-            if result==STEER_ACK:
+            if result in (STEER_ACK,LIVE_STEER_ACK):
                 r.effect()
                 if msg.get('_edited'):
                     r._check_msg_dedup(room,msg)
                 chat,tid=map(int,room.split(':'))
-                tg.call('sendMessage',chat_id=chat,message_thread_id=tid or None,text=result,_to=4)
+                try:
+                    tg.call('sendMessage',chat_id=chat,message_thread_id=tid or None,text=result,_to=15)
+                except Exception as exc:
+                    r.log.warning('steer ack failed %s',type(exc).__name__)
                 return
             # Original task already finished/unsteerable before fast worker ran:
             # Never run a full model turn on the single cb=2 fast lane; re-queue to cb=0.
@@ -436,15 +444,37 @@ def handle(tg,msg):
             return
     if op in FAST:
         if room:
-            r.effect();result=fast(room,op,arg,uid)
+            stopped_ref=[]
+            r.effect();result=fast(room,op,arg,uid,_stopped_job=stopped_ref)
             chat,tid=map(int,room.split(':'))
-            tg.call('sendMessage',chat_id=chat,message_thread_id=tid or None,text=result,_to=4)
+            resp=None
+            try:
+                resp=tg.call('sendMessage',chat_id=chat,message_thread_id=tid or None,text=result,_to=15)
+            except Exception as exc:
+                r.log.warning('fast cmd reply failed %s',type(exc).__name__)
+            if stopped_ref:
+                sj=stopped_ref[0]
+                smid=(resp or {}).get('result',{}).get('message_id') if isinstance(resp,dict) else None
+                done_txt=None
+                with lock:
+                    sj.stop_mid=smid
+                    if smid is not None and sj.stop_finished_text and not sj.stop_notified:
+                        sj.stop_notified=True
+                        done_txt=sj.stop_finished_text
+                if done_txt and smid is not None:
+                    try:
+                        tg.call('editMessageText',chat_id=chat,message_id=smid,text=done_txt,_to=10)
+                    except Exception:
+                        pass
         return
     if op in INSTANT_CMDS and room and not any(msg.get(k) for k in ('photo','document','audio','voice','video')):
         txt=(msg.get('text') or msg.get('caption') or '').strip()
         if r.SECRET.search(txt):
             chat,tid=map(int,room.split(':'))
-            tg.call('sendMessage',chat_id=chat,message_thread_id=tid or None,text='실패 · 정책 또는 입력 확인',_to=4)
+            try:
+                tg.call('sendMessage',chat_id=chat,message_thread_id=tid or None,text='실패 · 정책 또는 입력 확인',_to=15)
+            except Exception:
+                pass
             return
         r.effect()
         r.command(tg,room,txt)
@@ -468,7 +498,7 @@ def handle(tg,msg):
         try:
             barrier=r.kv_get('erased:'+key[0])
             if uid is not None and barrier and uid<=int(barrier):raise Halt()
-            if not parse(msg)[0].startswith('/'):
+            if not op.startswith('/'):
                 msg=dict(msg)
                 for field in ('text','caption'):
                     if msg.get(field):msg[field]=r.redact_chat(msg[field])
@@ -483,4 +513,21 @@ def handle(tg,msg):
             if unknown and uid is not None:raise
             chat,tid=map(int,room.split(':'))
             tg.call('sendMessage',chat_id=chat,message_thread_id=tid or None,text=f'#{key[1]} '+('결과 불명 · 복구필요' if unknown else '실패 · 정책 또는 입력 확인'))
-        finally:local.job=None
+        finally:
+            if j.stop.is_set():
+                done_txt='⏹️ 작업을 멈췄어요.' if not j.effect else '⏹️ 작업을 멈췄어요. (직전 일부 단계는 이미 반영됐을 수 있어요.)'
+                smid=None
+                with lock:
+                    j.stop_finished_text=done_txt
+                    if j.stop_mid is not None and not j.stop_notified:
+                        j.stop_notified=True
+                        smid=j.stop_mid
+                if smid is not None:
+                    chat,tid=map(int,room.split(':'))
+                    try:
+                        eresp=tg.call('editMessageText',chat_id=chat,message_id=smid,text=done_txt,_to=10)
+                        if not isinstance(eresp,dict) or eresp.get('ok') is not True:
+                            tg.call('sendMessage',chat_id=chat,message_thread_id=tid or None,text=done_txt,_to=10)
+                    except Exception:
+                        pass
+            local.job=None

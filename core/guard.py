@@ -1,5 +1,5 @@
 """Positive grammar only. Unknown commands never reach the approver."""
-import sys, socket, json, re
+import os, sys, socket, json, re
 
 
 _SENSITIVE_NAMES = frozenset({
@@ -46,6 +46,19 @@ _BASH_DESTRUCTIVE_RE = re.compile(
     r'systemctl\s+(?:--user\s+)?(?:stop|disable|mask|restart)\s+(?:--\s+)?taemong-'
     r')'
 )
+
+_MAIN_LONG_SLEEP_RE = re.compile(r'(?:^|[;&|\n`(\s])sleep\s+([0-9]+)(?:\.[0-9]+)?([smh]?)(?=$|[;&|\n`)\s])', re.I)
+_MAIN_EXT_AGENT_RE = re.compile(r'(?:^|[;&|\n`(\s])(?:codex\s+exec\b|agy\s+(?:--print|--stream-json|-p)\b|claude\s+-p\b)')
+
+
+def _has_long_sleep(cmd):
+    for m in _MAIN_LONG_SLEEP_RE.finditer(cmd):
+        val = int(m.group(1))
+        unit = (m.group(2) or 's').lower()
+        sec = val * (3600 if unit == 'h' else 60 if unit == 'm' else 1)
+        if sec >= 25:
+            return sec
+    return 0
 
 
 def unique(pairs):
@@ -184,7 +197,12 @@ def check():
 
     if data.get('tool_name', 'Bash') != 'Bash' or len(sys.argv) != 3:
         return False
-    cmd = data['tool_input']['command']
+    tool_in = data.get('tool_input')
+    if not isinstance(tool_in, dict):
+        return False
+    if tool_in.get('run_in_background'):
+        return 'run_in_background is not supported in headless relay mode (it hangs the turn after your final reply). For long jobs, launch detached (e.g. nohup ... >/tmp/job.log 2>&1 </dev/null &) and reply immediately.'
+    cmd = tool_in['command']
     if type(cmd) is not str or not cmd.strip() or not re.fullmatch(r'-?[0-9]+:[0-9]+', sys.argv[2]):
         return False
     dequoted = re.sub(r"""['"\\]""", '', cmd)
@@ -195,6 +213,11 @@ def check():
             return False
         if _BASH_DESTRUCTIVE_RE.search(variant):
             return False
+    if os.environ.get('TAEMONG_BG_SUBAGENT') != '1':
+        if _MAIN_EXT_AGENT_RE.search(cmd):
+            return '메인 대화창 Bash에서 외부 AI(codex/agy/claude)를 직접 실행하지 마라. 지금 바로 Bash를 멈추고 {"relay_tool":"bg_spawn","name":"작업 제목","content":"구체적인 경로·기준·지시"} (복수 작업은 tasks 배열) JSON 1줄만 출력해 백그라운드 서브에이전트로 넘겨 대화창을 열어라.'
+        if _has_long_sleep(cmd):
+            return '메인 대화창에서 긴 대기(sleep 25초 이상)를 실행하면 사용자가 대화할 수 없다. 지금 바로 Bash를 멈추고 {"relay_tool":"bg_spawn","name":"작업 제목","content":"구체적인 경로·기준·지시"} JSON 1줄만 출력해 백그라운드 서브에이전트로 넘겨 대화창을 열어라.'
     if _is_safe_readonly_bash(cmd):
         return True
     return _prompt(sys.argv[1], sys.argv[2], cmd)
@@ -205,6 +228,7 @@ if __name__ == '__main__':
         permitted = check()
     except BaseException:
         permitted = False
-    if not permitted:
+    if permitted is not True:
+        reason = permitted if isinstance(permitted, str) else 'Taemong-gateway approval denied or unavailable. Do not retry.'
         print(json.dumps({'hookSpecificOutput': {'hookEventName': 'PreToolUse',
-              'permissionDecision': 'deny', 'permissionDecisionReason': 'Taemong-gateway approval denied or unavailable. Do not retry.'}}))
+              'permissionDecision': 'deny', 'permissionDecisionReason': reason}}))

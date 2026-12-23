@@ -90,6 +90,7 @@ class Turn:
                 raise ValueError('thread mismatch')
             self.emit('thread.started', thread_id=self.sid)
             self.started = True  # Never replay via exec after submitting a turn.
+            self.job.live_steer = True
             send(id=3, method='turn/start', params=dict(threadId=self.sid, input=self.inputs,
                                                        effort=self.effort or None))
         elif ident == 3:
@@ -186,6 +187,7 @@ def run(job, flags, thread, prompt, effort, *, env, cwd, timeout, callback):
             raise control.Uncertain() from exc
         return None
     finally:
+        job.live_steer = False
         proc.stdin.close()
         proc.stdout.close()
         try:

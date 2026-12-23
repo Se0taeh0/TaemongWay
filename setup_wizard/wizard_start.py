@@ -1,5 +1,8 @@
 """Start a wizard-configured private relay, optionally through user systemd."""
-import fcntl
+try:
+    import fcntl
+except ImportError:
+    fcntl = None
 import os
 from pathlib import Path
 import re
@@ -52,7 +55,16 @@ def run(root: Path):
             or not re.fullmatch(r"[1-9][0-9]{0,15}:[A-Za-z0-9_-]{30,128}",
                                 settings.get("TELEGRAM_BOT_TOKEN", ""))):
         raise ValueError("봇 인증 설정을 확인해 줘. python3 setup_wizard/wizard.py 로 다시 설정할 수 있어.")
-    env = dict(os.environ, **settings, RELAY_DATA="data", RELAY_SERVICE=UNIT)
+    base_path = [
+        f"{Path.home()}/.local/bin",
+        f"{Path.home()}/.bun/bin",
+        f"{Path.home()}/.npm-global/bin",
+        "/usr/local/bin",
+        "/usr/bin",
+        "/bin",
+    ]
+    merged_path = ":".join(dict.fromkeys([*base_path, *(p for p in os.environ.get("PATH", "").split(":") if p)]))
+    env = dict(os.environ, **settings, PATH=merged_path, RELAY_DATA="data", RELAY_SERVICE=UNIT)
     python = root / ".venv/bin/python3"
     if not os.access(python, os.X_OK):
         python = Path(sys.executable)
@@ -147,9 +159,9 @@ def _install(root):
             raise ValueError("같은 이름의 서비스가 있어서 변경하지 않았어.")
         _check(root)
         target.parent.mkdir(parents=True, exist_ok=True)
-        with target.open("x", encoding="utf-8") as handle:
+        fd = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
             handle.write(_unit(root))
-        os.chmod(target, 0o600)
     _ctl("daemon-reload")
     _owned(root)
     previous = None

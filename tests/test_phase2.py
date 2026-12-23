@@ -110,14 +110,11 @@ class Integration(unittest.TestCase):
             for item in replies:
                 self.assertTrue(item['text'].startswith('@otherbot '))
                 self.assertNotIn('@evil',item['text'])
-    def test_peer_pause_after_stop(self):
-        with patch.object(r,'guest_answer',return_value='ok') as f:
-            r.control.fast('-2:617','/stop','',None)
-            self.send('@relaybot 안녕',-2,617,33,True,71)
-            f.assert_not_called()
-            r.kv_set('peer_pause:-2',0)
-            self.send('@relaybot 안녕',-2,617,33,True,72)
-            f.assert_called_once()
+    def test_stop_does_not_pause_peers(self):
+        out = r.control.fast('-2:617', '/stop', '', None)
+        self.assertEqual(out, '멈출 작업 없음')
+        self.assertNotIn('봇끼리 대화', out)
+        self.assertEqual(r.kv_get('peer_pause:-2', ''), '')
     def test_share(self):
         with patch.object(r,'run_claude',return_value='forwarded') as f:
             self.send('uniqueSrc',-2,10);self.send('dest',-2,11)

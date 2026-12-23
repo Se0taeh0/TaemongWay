@@ -204,7 +204,26 @@ def prepare_partial(text, root, secret, *, extra_roots=(), owner_mode=False):
             return '(첨부 처리 실패: 파일 읽기 오류)'
         if path not in paths:paths.append(path)
         return ''
-    clean=re.sub(r'[ \t]*\n(?:[ \t]*\n){2,}','\n\n',_LINK.sub(replace,text)).strip()
+    replaced = _LINK.sub(replace, text)
+    if paths:
+        cleaned_lines = []
+        orig_lines = text.splitlines()
+        new_lines = replaced.splitlines()
+        if len(orig_lines) == len(new_lines):
+            for ol, nl in zip(orig_lines, new_lines):
+                if ol != nl:
+                    # Clean dangling separator/colon artifacts left solely by stripped links.
+                    nl = re.sub(r'[ \t]*(?:[·|/,][ \t]*)+$', '', nl)
+                    nl = re.sub(r'([:：])[ \t]*(?:[·|/,][ \t]*)+$', r'\1', nl)
+                    if re.match(r'^[ \t]*[-*•·|/,]+[ \t]*$', nl):
+                        nl = ''
+                    elif re.match(r'^[ \t]*[-*•][ \t]*(?:첨부|파일|이미지|영상|사진|결과|비교|시트|추천본|새[ \t]*그림|원본[^\n:：]{0,20})[ \t]*[:：][ \t]*$', nl):
+                        nl = ''
+                cleaned_lines.append(nl)
+            replaced = '\n'.join(cleaned_lines)
+        else:
+            replaced = re.sub(r'(?m)^[ \t]*[-*•·|/,]+[ \t]*$', '', replaced)
+    clean = re.sub(r'[ \t]*\n(?:[ \t]*\n){2,}', '\n\n', replaced).strip()
     if re.search(r'(?m)^\s*MEDIA:|\]\(sandbox:',clean):raise PermissionError('unsafe attachment')
     return clean,paths
 

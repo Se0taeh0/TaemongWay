@@ -43,7 +43,7 @@ def format_quota(data_dir, conf, provider, acc, kst):
     if not slot:
         return unknown
     try:
-        res = _read_quota_file(data_dir, provider, slot, max_age=300)
+        res = _read_quota_file(data_dir, provider, slot, max_age=600)
         if not res:
             return unknown
         data, now = res

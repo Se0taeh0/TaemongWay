@@ -113,3 +113,10 @@ class PairTest(unittest.TestCase):
             self.assertFalse(wp.check(TOKEN))
             self.assertEqual(api.call_count, 3)
         self.prompt.assert_not_called()
+
+    def test_deep_link_start_pairing(self):
+        responses = [BOT, HOOK, [message(10, text=f"/start {CODE.lower()}")], []]
+        with patch.object(wp, "_api", side_effect=responses):
+            self.assertEqual(wp.pair(), (42, TOKEN))
+        self.assertEqual(wp.last_username(), "test_bot")
+        self.assertIn(f"https://t.me/test_bot?start={CODE}", self.output.getvalue())

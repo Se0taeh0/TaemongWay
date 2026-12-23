@@ -258,7 +258,7 @@ class WorkCard:
             else:
                 st_label = result or ('결과 미확인' if status else '진행 중')
                 shown = f'{phrase} · {st_label}'
-            line = f'· {title} · {shown}'
+            line = f'· {shown}'
             size += len(line) + 1
             if size > 3700:
                 lines.append(f'… 이전 {total-len(lines)}건 생략')
@@ -394,6 +394,11 @@ class DraftStreamer:
         self.last_flush = 0.0
         self.last_sent = ''
         self._round_gen = 0
+        self._seal_inflight = {}
+        self._last_sealed = ''
+        self._sealing = 0
+        self._seal_lock = threading.Lock()
+        self._keep_partial = False
 
     def _current_interval_locked(self):
         if self.interval_fn is not None:
@@ -408,6 +413,97 @@ class DraftStreamer:
             return min(0.95, max(self.throttle_s * 1.8, 0.75))
         return self.throttle_s
 
+    def _safe_commit(self, raw, *, min_len=None):
+        s = (raw or '').strip()
+        need = self.min_chars if min_len is None else min_len
+        if len(s) < need:
+            return None
+        if (s.startswith(('{', '```json', '```relay-tool'))
+                or '"relay_tool"' in s or _MEDIA_LINE_RE.search(s) or '[[audio_as_voice]]' in s
+                or '[REMEMBER:' in s or '[TEACH:' in s or 'sandbox:' in s):
+            return None
+        if self.is_unsafe_fn(s):
+            return None
+        if len(s) > 3800:
+            s = s[:3800] + '…'
+        return s
+
+    def seal_round(self):
+        """Preserve any safe intermediate text before a tool call instead of deleting it."""
+        action = None
+        with self._flush_cond:
+            if self.closed:
+                return
+            raw = self._current_text_locked().strip()
+            old_mid = self.mid
+            flushing = self._flushing
+            suppressed = self.suppressed
+            gen = self._round_gen
+            min_len = 2 if (old_mid is not None or flushing) else self.min_chars
+            clean = None if suppressed else self._safe_commit(raw, min_len=min_len)
+            if clean and clean == self._last_sealed and old_mid is None and not flushing:
+                clean = None
+            self.buf.clear()
+            self._buf_len = 0
+            self.full_override = None
+            self.suppressed = False
+            self._pending_preview = None
+            self._dirty = False
+            self._force = False
+            self._round_gen += 1
+            self.last_sent = ''
+            self.last_flush = 0.0
+            self._flush_count = 0
+            self.mid = None
+            if old_mid is not None:
+                if clean:
+                    self._last_sealed = clean
+                    self._sealing += 1
+                    action = ('edit', old_mid, clean, flushing)
+                else:
+                    action = ('delete', old_mid, None, flushing)
+            elif flushing:
+                self._seal_inflight[gen] = clean
+                if clean:
+                    self._last_sealed = clean
+            elif clean:
+                self._last_sealed = clean
+                self._sealing += 1
+                action = ('send', None, clean, False)
+        if action is None:
+            return
+        kind, m, txt, fl = action
+
+        def _run_seal():
+            try:
+                if fl:
+                    deadline = time.monotonic() + 30.0
+                    with self._flush_cond:
+                        while self._flushing:
+                            rem = deadline - time.monotonic()
+                            if rem <= 0:
+                                break
+                            self._flush_cond.wait(timeout=rem)
+                with self._seal_lock:
+                    if kind == 'edit':
+                        self.edit_fn(m, txt)
+                    elif kind == 'send':
+                        self.send_fn(txt)
+                    elif kind == 'delete':
+                        self.delete_fn(m)
+            except Exception:
+                pass
+            finally:
+                if kind in ('edit', 'send'):
+                    with self._flush_cond:
+                        self._sealing = max(0, self._sealing - 1)
+                        self._flush_cond.notify_all()
+
+        if self.async_flush:
+            threading.Thread(target=_run_seal, daemon=True).start()
+        else:
+            _run_seal()
+
     def reset_round(self, *, drop_mid=False):
         old_mid = None
         flushing = False
@@ -420,6 +516,7 @@ class DraftStreamer:
             self._dirty = False
             self._force = False
             if drop_mid:
+                self._seal_inflight.pop(self._round_gen, None)
                 self._round_gen += 1
                 self.last_sent = ''
                 self.last_flush = 0.0
@@ -470,6 +567,7 @@ class DraftStreamer:
                     if not self._force:
                         interval = self._current_interval_locked()
                         if interval is None:
+                            # Rate budget reserved for finalize(); pause intermediate edits cleanly.
                             self._flush_cond.wait(timeout=1.0)
                             continue
                         if self.last_flush:
@@ -500,17 +598,37 @@ class DraftStreamer:
                 try:
                     if mid_to_edit is None:
                         new_mid = self.send_fn(preview)
-                        late_del = None
+                        late_action = None
                         with self._flush_cond:
-                            if self._aborted or self._round_gen != gen:
-                                late_del = new_mid
+                            if self._aborted:
+                                seal_txt = self._seal_inflight.pop(gen, None)
+                                if new_mid is not None:
+                                    if self._keep_partial and seal_txt:
+                                        late_action = ('edit', new_mid, seal_txt)
+                                    else:
+                                        late_action = ('delete', new_mid, None)
+                            elif self._round_gen != gen:
+                                seal_txt = self._seal_inflight.pop(gen, None)
+                                if new_mid is not None:
+                                    if seal_txt:
+                                        late_action = ('edit', new_mid, seal_txt)
+                                    else:
+                                        late_action = ('delete', new_mid, None)
                             elif new_mid is not None:
                                 self.mid = new_mid
                                 self.last_sent = preview
                                 self._flush_count += 1
                                 ok = True
-                        if late_del is not None:
-                            self.delete_fn(late_del)
+                        if late_action is not None:
+                            kind, lm, ltxt = late_action
+                            try:
+                                with self._seal_lock:
+                                    if kind == 'edit':
+                                        self.edit_fn(lm, ltxt)
+                                    else:
+                                        self.delete_fn(lm)
+                            except Exception:
+                                pass
                     else:
                         ok = bool(self.edit_fn(mid_to_edit, preview))
                         if ok:
@@ -524,9 +642,11 @@ class DraftStreamer:
                     finished = time.monotonic()
                     with self._flush_cond:
                         if ok:
+                            # Keep steady cadence, and ensure at least a short breath after slow RTTs.
                             iv = self._current_interval_locked() or self.throttle_s
                             self.last_flush = max(started, finished - max(0.0, iv - 0.18))
                         elif not self.closed and self._round_gen == gen:
+                            # Failed/flooded edit: back off slightly and keep dirty to retry later.
                             self.last_flush = finished + 0.8
                             self._dirty = True
                         self._flushing = False
@@ -547,26 +667,31 @@ class DraftStreamer:
             if su.get('step_type') == 'agent_response' and isinstance(su.get('text_delta'), str):
                 delta = su['text_delta']
             elif su.get('tool_name'):
-                self.reset_round(drop_mid=True)
+                self.seal_round()
                 return
         elif ev.get('type') == 'stream_event' and isinstance(ev.get('event'), dict):
             se = ev['event']
             if se.get('type') == 'content_block_start' and (se.get('content_block') or {}).get('type') == 'tool_use':
-                self.reset_round(drop_mid=True)
+                self.seal_round()
                 return
             if se.get('type') in ('content_block_stop', 'message_stop'):
                 force_flush = True
             elif isinstance(se.get('delta'), dict) and isinstance(se['delta'].get('text'), str):
                 delta = se['delta']['text']
         elif ev.get('type') == 'content_block_start' and (ev.get('content_block') or {}).get('type') == 'tool_use':
-            self.reset_round(drop_mid=True)
+            self.seal_round()
             return
         elif ev.get('type') in ('content_block_stop', 'message_stop'):
             force_flush = True
         elif ev.get('type') == 'assistant' and isinstance(ev.get('message'), dict):
             blocks = ev['message'].get('content')
             if isinstance(blocks, list) and any(isinstance(b, dict) and b.get('type') == 'tool_use' for b in blocks):
-                self.reset_round(drop_mid=True)
+                txt = ''.join(b.get('text', '') for b in blocks if isinstance(b, dict) and b.get('type') == 'text' and isinstance(b.get('text'), str))
+                if txt:
+                    with self._flush_cond:
+                        if not self.closed and not self.suppressed:
+                            self.full_override = txt
+                self.seal_round()
                 return
             if isinstance(blocks, list):
                 txt = ''.join(b.get('text', '') for b in blocks if isinstance(b, dict) and b.get('type') == 'text' and isinstance(b.get('text'), str))
@@ -578,7 +703,17 @@ class DraftStreamer:
         elif ev.get('type') in ('item.started', 'item.updated', 'item.completed') and isinstance(ev.get('item'), dict):
             it = ev['item']
             if it.get('type') in ('command_execution', 'file_change', 'mcp_tool_call', 'web_search', 'collab_tool_call'):
-                self.reset_round(drop_mid=True)
+                self.seal_round()
+                return
+            if (ev.get('type') == 'item.completed'
+                    and it.get('type') == 'agent_message'
+                    and it.get('phase') == 'commentary'
+                    and isinstance(it.get('text'), str)
+                    and it['text'].strip()):
+                with self._flush_cond:
+                    if not self.closed and not self.suppressed:
+                        self.full_override = it['text']
+                self.seal_round()
                 return
             if (ev.get('type') in ('item.updated', 'item.completed')
                     and it.get('type') == 'agent_message'
@@ -612,6 +747,7 @@ class DraftStreamer:
                     self.suppressed = True
                     return
                 self._dirty = True
+                # Avoid firing a wasted '▍' edit right before finalize() on block/message stop.
                 if self._worker is None or not self._worker.is_alive():
                     self._worker = threading.Thread(target=self._flush_loop, daemon=True)
                     self._worker.start()
@@ -649,10 +785,10 @@ class DraftStreamer:
         self._force = False
         self._flush_cond.notify_all()
         deadline = time.monotonic() + 5.5
-        while self._flushing:
+        while self._flushing or self._sealing > 0:
             rem = deadline - time.monotonic()
             if rem <= 0:
-                self._timed_out = True
+                self._timed_out = bool(self._flushing)
                 break
             self._flush_cond.wait(timeout=rem)
 
@@ -666,6 +802,20 @@ class DraftStreamer:
                 self._flush_cond.wait(timeout=rem)
         try:
             self.delete_fn(mid)
+        except Exception:
+            pass
+
+    def _seal_after_flush(self, mid, text):
+        deadline = time.monotonic() + 30.0
+        with self._flush_cond:
+            while self._flushing:
+                rem = deadline - time.monotonic()
+                if rem <= 0:
+                    break
+                self._flush_cond.wait(timeout=rem)
+        try:
+            with self._seal_lock:
+                self.edit_fn(mid, text)
         except Exception:
             pass
 
@@ -691,15 +841,37 @@ class DraftStreamer:
             self.delete_fn(mid)
         return False
 
-    def abort(self):
+    def abort(self, *, keep_partial=False):
         with self._flush_cond:
+            raw = self._current_text_locked().strip()
+            clean = None if (not keep_partial or self.suppressed) else self._safe_commit(raw, min_len=2)
             self._aborted = True
+            self._keep_partial = bool(clean)
+            if clean and self._flushing and self.mid is None:
+                self._seal_inflight[self._round_gen] = clean
             self._close_and_wait_locked()
             mid = self.mid
             self.mid = None
             timed_out = self._timed_out
         if mid is not None:
-            if timed_out:
+            if clean:
+                if timed_out:
+                    threading.Thread(target=self._seal_after_flush, args=(mid, clean), daemon=True).start()
+                elif self.async_flush:
+                    def _seal_now(m=mid, txt=clean):
+                        try:
+                            with self._seal_lock:
+                                self.edit_fn(m, txt)
+                        except Exception:
+                            pass
+                    threading.Thread(target=_seal_now, daemon=True).start()
+                else:
+                    try:
+                        with self._seal_lock:
+                            self.edit_fn(mid, clean)
+                    except Exception:
+                        pass
+            elif timed_out:
                 threading.Thread(target=self._delete_after_flush, args=(mid,), daemon=True).start()
             elif self.async_flush:
                 threading.Thread(target=self.delete_fn, args=(mid,), daemon=True).start()
@@ -763,14 +935,12 @@ class ProgressMessages:
                 self.parts.append(step['text_delta'])
         elif kind == 'content_block_start' and (ev.get('content_block') or {}).get('type') == 'tool_use':
             self.publish()
-        elif ev.get('type') == 'assistant' and isinstance(ev.get('message'), dict):
-            blocks = ev['message'].get('content')
-            if isinstance(blocks, list) and any(isinstance(b, dict) and b.get('type') == 'tool_use' for b in blocks):
-                self.reset_round(drop_mid=True)
-                return
         elif isinstance(ev.get('delta'), dict) and isinstance(ev['delta'].get('text'), str):
             self.parts.append(ev['delta']['text'])
         elif kind == 'assistant' and isinstance(ev.get('message'), dict):
-            for part in ev['message'].get('content') or []:
-                if isinstance(part, dict) and part.get('type') == 'tool_use':
-                    self.publish()
+            blocks = ev['message'].get('content')
+            if isinstance(blocks, list) and any(isinstance(b, dict) and b.get('type') == 'tool_use' for b in blocks):
+                txt = ''.join(b.get('text', '') for b in blocks if isinstance(b, dict) and b.get('type') == 'text' and isinstance(b.get('text'), str))
+                if txt and not self.parts:
+                    self.parts = [txt]
+                self.publish()

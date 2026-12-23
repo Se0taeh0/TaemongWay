@@ -153,7 +153,7 @@ def pump(r,tg):
         uid,chat,topic=row
         batch=[]
         for seq,name,data in r.DB.execute("select seq,name,data from media_out where uid=? and state='ready' order by seq limit 10",(uid,)):
-            photo=Path(name).suffix.lower() in ('.jpg','.jpeg','.png','.webp')
+            photo=Path(name).suffix.lower() in ('.jpg','.jpeg','.png','.webp') and len(data or b'')<=9_500_000
             if batch and not photo:break
             batch.append((seq,Path(name),data))
             if not photo:break
@@ -187,6 +187,9 @@ def pump(r,tg):
                     send([(i,p,data)])
                 return
             settle(items,'failed')
+            r.log.warning('media send failed chat=%s code=%s desc=%s files=%s',
+                          chat, resp.get('error_code'), str(resp.get('description') or '')[:120],
+                          ','.join(p.name for _, p, _ in items))
         except Exception as exc:
             settle(items,'unknown');r.log.warning('media uncertain %s',type(exc).__name__)
     send(batch)

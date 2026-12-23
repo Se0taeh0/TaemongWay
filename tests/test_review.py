@@ -36,8 +36,9 @@ class Review(unittest.TestCase):
         stream=''.join(json.dumps(ev)+'\n' for ev in events)
         for i in range(0,len(stream),17):cb(stream[i:i+17])
         result=progress.close('전송 완료')
-        for text in ('도구 3회','테스트 실행 (터미널)','파일 읽기','실패','터미널 실행'):
+        for text in ('도구 3회','실패','…'):
             self.assertIn(text,result)
+        self.assertEqual(len([ln for ln in result.splitlines() if ln.startswith('· ')]),3)
         self.assertNotIn('private_text',result)
 
     def test_work_card_live_and_bounded(self):
@@ -50,7 +51,7 @@ class Review(unittest.TestCase):
         try:
             progress.record(0,'파일 확인')
             self.assertTrue(first.wait(5))
-            self.assertIn('파일 확인 · ',seen[0])
+            self.assertIn('도구 1회',seen[0])
             self.assertIn('…',seen[0])
             for k in range(500):progress.record(k,'검색','완료')
         finally:result=progress.close('중단')
@@ -625,7 +626,7 @@ class Review(unittest.TestCase):
         with patch.object(r,'run_claude',side_effect=steps):
             r.handle(self.t,msg('목록 확인해줘',423))
         edits=[kw['text'] for m,kw in self.t.events if m=='editMessageText']
-        self.assertIn('파일 목록 확인',edits[-1])
+        self.assertTrue(edits[-1].startswith('✅ 끝'))
         self.assertIn('도구 1회',edits[-1])
 
     def test_auto_memory_recall_and_unlocked_modes(self):
@@ -954,7 +955,7 @@ class Review(unittest.TestCase):
         self.assertEqual(len(shots),1)
         edits=[kw['text'] for m,kw in self.t.events if m=='editMessageText']
         self.assertTrue(edits[-1].startswith('✅ 끝'))
-        self.assertIn('화면 캡처',edits[-1])
+        self.assertIn('도구 5회',edits[-1])
         sent=[kw['text'] for m,kw in self.t.events if m=='sendMessage']
         self.assertTrue(any('확장 도구 검증 완료' in x for x in sent))
 
@@ -2205,8 +2206,9 @@ class Review(unittest.TestCase):
 
         # 15. Token & reply optimization: fast_chat lean prompt, stable system note, ctx dedup, same-engine AGY compaction
         self.assertTrue(r._FAST_CHAT_PAT.fullmatch('야'))
-        self.assertTrue(r._FAST_CHAT_PAT.fullmatch('응'))
-        self.assertTrue(r._FAST_CHAT_PAT.fullmatch('알았어'))
+        self.assertTrue(r._FAST_CHAT_PAT.fullmatch('안녕'))
+        self.assertFalse(r._FAST_CHAT_PAT.fullmatch('응'))
+        self.assertFalse(r._FAST_CHAT_PAT.fullmatch('알았어'))
         self.assertFalse(r._FAST_CHAT_PAT.fullmatch('고쳐'))
         self.assertFalse(r._FAST_CHAT_PAT.fullmatch('ㄱㄱ'))
         fc_seen=[]

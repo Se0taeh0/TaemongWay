@@ -11,6 +11,11 @@ import warnings
 from wizard_ui import Back
 
 _TOKEN = re.compile(r"[1-9][0-9]{0,15}:[A-Za-z0-9_-]{30,128}")
+_LAST_USERNAME = ""
+
+
+def last_username():
+    return _LAST_USERNAME
 
 
 class _Offline(ValueError):
@@ -103,10 +108,12 @@ def _identify(expected_bot):
             raise ValueError("봇 사용자명을 확인할 수 없어.")
         if expected_bot is not None and str(bot.get("id")) != str(expected_bot):
             raise ValueError("기존 봇과 다른 봇이야. 같은 봇의 새 토큰으로 다시 시도해 줘.")
+        global _LAST_USERNAME
+        _LAST_USERNAME = str(bot["username"])
         print(f"✓ 봇 확인  https://t.me/{bot['username']}")
         webhook = _request(token, "getWebhookInfo")
         if not isinstance(webhook, dict) or webhook.get("url") != "":
-            raise ValueError("웹훅이 없다는 걸 확인할 수 없어. 다른 전용 봇을 사용해 줘.")
+            raise ValueError("이미 다른 서비스의 웹훅이 연결된 봇이야. @BotFather에서 새 전용 봇을 만들거나 웹훅을 해제한 뒤 다시 시도해 줘.")
         return token
 
 
@@ -120,29 +127,42 @@ def _owner(update, code):
             or message.get("forward_origin") or message.get("via_bot")):
         return None
     text = message.get("text")
-    if isinstance(text, str) and hmac.compare_digest(text.strip().upper().encode(), code.encode()):
+    if not isinstance(text, str):
+        return None
+    cleaned = text.strip()
+    # Support 1-click Telegram deep link (/start <CODE>) as well as plain code paste.
+    m = re.match(r"^/start(?:@[A-Za-z0-9_]+)?\s+(\S+)$", cleaned, re.I)
+    candidate = (m.group(1) if m else cleaned).upper()
+    if hmac.compare_digest(candidate.encode(), code.encode()):
         return uid
     return None
 
 
 def pair(expected_bot=None):
     """Return (owner_id, token) only after one successful private pairing."""
-    print("전용 봇이 없다면 https://t.me/BotFather 에서 /newbot으로 만들어 줘.")
+    global _LAST_USERNAME
+    _LAST_USERNAME = ""
+    print("전용 봇이 없다면 https://t.me/BotFather 에서 /newbot 으로 만들고 토큰을 복사해 줘.")
     token = _identify(expected_bot)
     print("인증 중 봇의 대기 메시지를 받아 확인해. 인증 전까지의 메시지는 다른 앱에서 받을 수 없어.")
     if _answer(input("이 봇으로 인증할까? [y/N] › ")) not in ("y", "yes", "네", "예"):
         raise ValueError("봇 연결을 취소했어.")
     while True:
-        result = _poll(token)
+        result = _poll(token, _LAST_USERNAME)
         if result:
             return result
         _retry("인증 시간이 지났어. 새 코드로 다시 시도할까?")
 
 
-def _poll(token):
+def _poll(token, username=""):
     code = secrets.token_hex(8).upper()
-    print("위 링크에서 시작을 누르고 3분 안에 아래 일회용 코드를 봇에게 1:1로 보내 줘.")
-    print("본인 계정으로만 인증하고, 코드는 다른 사람에게 공유하지 마.")
+    if username:
+        print("아래 링크를 눌러 텔레그램에서 [시작]만 누르면 3분 안에 자동으로 인증돼.")
+        print(f"https://t.me/{username}?start={code}")
+        print("직접 입력하려면 아래 일회용 코드를 봇에게 1:1로 보내도 돼. (다른 사람과 공유 금지)")
+    else:
+        print("위 링크에서 시작을 누르고 3분 안에 아래 일회용 코드를 봇에게 1:1로 보내 줘.")
+        print("본인 계정으로만 인증하고, 코드는 다른 사람에게 공유하지 마.")
     print(code, flush=True)
     deadline = time.monotonic() + 180
     offset = 0

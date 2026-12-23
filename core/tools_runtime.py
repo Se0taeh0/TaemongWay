@@ -28,6 +28,7 @@ _TOOL_SPEC = {
     'recall': (('query',), ()),
     'remember': (('name', 'content'), ()),
     'delegate': (('name', 'content'), ()),
+    'bg_spawn': ((), ('name', 'content', 'query')),
     'gmail_search': (('query',), ()),
     'gmail_read': (('name',), ()),
     'gmail_attachment': (('name', 'query'), ('content',)),
@@ -69,6 +70,7 @@ _TOOL_LABELS = {
     'list': '파일 목록 확인', 'inspect': '파일 읽기', 'check': '파일 검사',
     'write': '파일 저장', 'recall': '기억 검색', 'remember': '기억 저장',
     'delegate': '하위 작업 실행',
+    'bg_spawn': '백그라운드 서브에이전트 실행',
     'gmail_search': '메일 검색', 'gmail_read': '메일 읽기', 'gmail_attachment': '첨부파일 저장',
     'notion_search': 'Notion 검색', 'notion_read': 'Notion 읽기', 'notion_query': 'Notion 표 조회',
     'notion_create': 'Notion 생성', 'notion_update': 'Notion 수정', 'notion_props': 'Notion 속성',
@@ -80,10 +82,33 @@ _TOOL_LABELS = {
 
 
 def _valid_tool_obj(obj):
-    if not isinstance(obj, dict) or 'relay_tool' not in obj or not set(obj) <= {'relay_tool', 'name', 'content', 'query'}:
+    if not isinstance(obj, dict) or 'relay_tool' not in obj:
         return None
     op = obj['relay_tool']
     if not isinstance(op, str) or op not in _TOOL_SPEC:
+        return None
+    if op == 'bg_spawn':
+        if not set(obj) <= {'relay_tool', 'name', 'content', 'tasks', 'query'}:
+            return None
+        name = obj.get('name')
+        if name is not None and type(name) is not str:
+            return None
+        content = obj.get('content')
+        tasks = obj.get('tasks')
+        has_content = type(content) is str and bool(content.strip())
+        has_tasks = isinstance(tasks, list) and bool(tasks) and all(
+            (type(it) is str and bool(it.strip()))
+            or (isinstance(it, dict) and any(type(it.get(k)) is str and it.get(k).strip() for k in ('content', 'prompt', 'task')))
+            for it in tasks
+        )
+        if not has_content and not has_tasks:
+            return None
+        if content is not None and type(content) is not str:
+            return None
+        if tasks is not None and not isinstance(tasks, list):
+            return None
+        return obj
+    if not set(obj) <= {'relay_tool', 'name', 'content', 'query'}:
         return None
     req, opt = _TOOL_SPEC[op]
     allowed_fields = set(req) | set(opt)
@@ -116,6 +141,16 @@ def parse_tool_call(text):
             return _valid_tool_obj(json.loads(s))
         except ValueError:
             return None
+    # Leading standalone bare JSON tool call (followed by newline + confirmation prose)
+    if s.startswith('{') and '"relay_tool"' in s and s.count('"relay_tool"') == 1:
+        try:
+            obj, end = json.JSONDecoder().raw_decode(s)
+        except ValueError:
+            obj, end = None, 0
+        if isinstance(obj, dict) and (not s[end:].strip() or s[end:].startswith(('\n', '\r'))):
+            parsed = _valid_tool_obj(obj)
+            if parsed is not None:
+                return parsed
     m = re.search(r'```(?:json|relay-tool)\s*\n(\{[\s\S]*?\})\s*\n```\s*$', s)
     if m:
         preamble = s[:m.start()].rstrip('\n')
@@ -127,18 +162,37 @@ def parse_tool_call(text):
             return _valid_tool_obj(json.loads(m.group(1).strip()))
         except ValueError:
             return None
-    # Trailing standalone bare JSON tool call on the final line (e.g. brief status note + {"relay_tool":...})
-    lines = s.splitlines()
-    last = lines[-1].strip() if lines else ''
-    if (len(lines) >= 2 and last.startswith('{') and last.endswith('}')
-            and '"relay_tool"' in last and s.count('"relay_tool"') == 1):
-        preamble = '\n'.join(lines[:-1]).strip()
-        if (preamble and len(preamble) <= 600 and '```' not in preamble
-                and not any(ln.lstrip().startswith('>') for ln in preamble.splitlines())):
+    # Trailing standalone bare JSON tool call (single-line or pretty-printed multi-line) after brief status text
+    if s.endswith('}') and '"relay_tool"' in s and s.count('"relay_tool"') == 1:
+        # Try candidate newline-anchored '{' starts from the end backwards
+        for m in reversed(list(re.finditer(r'(?m)^[ \t]*\{', s))):
+            cand = s[m.start():].strip()
+            if '"relay_tool"' not in cand:
+                continue
+            preamble = s[:m.start()].strip()
+            if (not preamble or len(preamble) > 600 or '```' in preamble
+                    or any(ln.lstrip().startswith('>') for ln in preamble.splitlines())):
+                continue
             try:
-                return _valid_tool_obj(json.loads(last))
+                parsed = _valid_tool_obj(json.loads(cand))
             except ValueError:
-                return None
+                continue
+            if parsed is not None:
+                return parsed
+    # Standalone bare bg_spawn JSON line surrounded by brief status text (not fenced or quoted)
+    if '"relay_tool"' in s and 'bg_spawn' in s and s.count('"relay_tool"') == 1 and '```' not in s:
+        for m in re.finditer(r'(?m)^[ \t]*\{', s):
+            if any(ln.lstrip().startswith('>') for ln in s[:m.start()].splitlines()):
+                continue
+            try:
+                obj, end = json.JSONDecoder().raw_decode(s[m.start():])
+            except ValueError:
+                continue
+            tail = s[m.start() + end:]
+            if isinstance(obj, dict) and obj.get('relay_tool') == 'bg_spawn' and (not tail.strip() or tail.startswith(('\n', '\r'))):
+                parsed = _valid_tool_obj(obj)
+                if parsed is not None:
+                    return parsed
     return None
 
 
@@ -383,6 +437,19 @@ def _run_tool_body(tg, room, job, obj, route, meta):
                 meta['status'] = 'denied'
             return res
         return cache.once(fingerprint, meta, delegate)
+    if op == 'bg_spawn':
+        if 'inspect' not in r.control.TOOLS.get(m, set()):
+            meta['status'] = 'denied'
+            return f'[도구 거부] 현재 모드({m})에서는 bg_spawn 사용 불가'
+        res = r.subagents.spawn(
+            tg, room, route,
+            name=obj.get('name') or '',
+            content=obj.get('content') or '',
+            tasks=obj.get('tasks'),
+        )
+        if res.startswith('[거부]'):
+            meta['status'] = 'denied'
+        return res
     required = _TOOL_PERM.get(op, op)
     if required not in r.control.TOOLS.get(m, set()):
         if required == 'write':
