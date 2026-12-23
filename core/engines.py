@@ -139,6 +139,9 @@ def run_claude(room, prompt, route, note, on_chunk=None):
     else:
         stdin_data = prompt
     c_env = dict(r.claude_env(room))
+    # Cap raw Bash / MCP output dumps so one verbose command cannot bloat every subsequent turn.
+    c_env.setdefault('BASH_MAX_OUTPUT_LENGTH', str(int(r.CONF.get('bash_max_output_chars', 10000) or 10000)))
+    c_env.setdefault('MAX_MCP_OUTPUT_TOKENS', str(int(r.CONF.get('max_mcp_output_tokens', 8000) or 8000)))
     if route.get('_bg_subagent'):
         c_env['TAEMONG_BG_SUBAGENT'] = '1'
     run_to = float(route.get('_timeout_s') or r.RUN_TIMEOUT)
