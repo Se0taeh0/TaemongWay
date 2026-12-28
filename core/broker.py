@@ -384,6 +384,18 @@ class Viewer:
                 pass
             loc.click()
             return True if free else _page_parts(p.url)[0] == expected
+        if op == 'click_download':
+            if not isinstance(extra, str) or not extra.strip():
+                raise ValueError()
+            dl_dir = self.data_dir / 'downloads'
+            dl_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+            with p.expect_download(timeout=240000) as info:
+                p.locator(extra).first.click()
+            dl = info.value
+            name = Path(dl.suggested_filename or 'download.bin').name
+            target = dl_dir / name
+            dl.save_as(str(target))
+            return {'ok': True, 'path': str(target)}
         if op == 'type_sel':
             if not isinstance(extra, (list, tuple)) or len(extra) != 2:
                 raise ValueError()
@@ -435,15 +447,32 @@ def serve(viewer, uid, *, allow_same_uid=False, sock_path=None):
             server.listen(4)
         finally:
             os.umask(old_umask)
+        server.settimeout(0.05)
         while True:
-            with server.accept()[0] as client:
+            try:
+                conn = server.accept()[0]
+            except socket.timeout:
+                # Sync Playwright only runs route callbacks while it is pumping events;
+                # without this, guarded requests hang and pages load forever while idle.
+                try:
+                    pg = viewer._adopt_active_page()
+                    if pg is not None:
+                        pg.wait_for_timeout(50)
+                except Exception:
+                    pass
+                continue
+            conn.settimeout(None)
+            with conn as client:
                 try:
                     if peer(client) != uid:
                         continue
                     client.settimeout(20)
                     req = json.loads(client.makefile('rb').readline(8192))
                     ok = viewer.act(*req)
-                except Exception:
+                except Exception as exc:
+                    import traceback, sys as _sys
+                    print(f'broker act failed op={req[0] if isinstance(req, list) and req else "?"}: {type(exc).__name__}: {exc}', file=_sys.stderr, flush=True)
+                    traceback.print_exc(limit=4, file=_sys.stderr)
                     ok = False
                 try:
                     if isinstance(ok, dict):
@@ -486,7 +515,7 @@ if __name__ == '__main__':
             chromium_sandbox=bool(cfg.get('chromium_sandbox', False)),
             no_viewport=True,
             locale='ko-KR',
-            accept_downloads=False,
+            accept_downloads=True,
             env={k: os.environ[k] for k in ('HOME', 'DISPLAY', 'XAUTHORITY', 'PATH', 'LANG', 'DBUS_SESSION_BUS_ADDRESS', 'XDG_RUNTIME_DIR') if k in os.environ},
             args=['--start-maximized', '--lang=ko-KR', '--disable-background-networking',
                   '--force-webrtc-ip-handling-policy=disable_non_proxied_udp'],

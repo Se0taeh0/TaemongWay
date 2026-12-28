@@ -200,8 +200,28 @@ async def run_listener(auth_only: bool = False, qr_auth: bool = False):
                            parse_id_set(os.environ.get('TG_PEER_TOPIC_IDS', '')))
     client.add_event_handler(handler, events.NewMessage(incoming=True))
     client.add_event_handler(handler, events.MessageEdited(incoming=True))
+    room_sock_path = Path(os.environ.get('TG_ROOM_INFO_SOCK', str(db_path.resolve().parent / 'room_info.sock')))
+    info_server = None
+    try:
+        info_server = await start_room_info_server(client, room_sock_path, allowed_chats, db_path)
+        log.info('Room info socket ready (read-only)')
+    except Exception as exc:
+        log.warning('Room info socket unavailable (%s)', type(exc).__name__)
     log.info('Listening for peer mentions and direct replies')
-    await client.run_until_disconnected()
+    try:
+        await client.run_until_disconnected()
+    finally:
+        if info_server is not None:
+            info_server.close()
+            try:
+                await info_server.wait_closed()
+            except Exception:
+                pass
+            try:
+                if room_sock_path.exists() and not room_sock_path.is_symlink():
+                    room_sock_path.unlink(missing_ok=True)
+            except Exception:
+                pass
 
 
 PHOTO_LIMIT = 3_500_000
@@ -395,6 +415,154 @@ def make_handler(db_path, bot_username, allowed_chats, peer_bot_ids, cooldown_se
             return inserted
 
     return on_new_message
+
+
+async def _resolve_custom_emoji_alt(client, emoji_id, emoji_cache):
+    if not emoji_id:
+        return ''
+    eid = int(emoji_id)
+    if eid in emoji_cache:
+        return emoji_cache[eid]
+    alt = ''
+    try:
+        from telethon.tl.functions.messages import GetCustomEmojiDocumentsRequest
+        from telethon.tl.types import DocumentAttributeCustomEmoji
+        docs = await asyncio.wait_for(client(GetCustomEmojiDocumentsRequest(document_id=[eid])), timeout=4)
+        for doc in (docs or []):
+            for attr in (getattr(doc, 'attributes', None) or []):
+                if isinstance(attr, DocumentAttributeCustomEmoji) and getattr(attr, 'alt', ''):
+                    alt = str(attr.alt)
+                    break
+            if alt:
+                break
+    except Exception:
+        alt = ''
+    emoji_cache[eid] = alt
+    return alt
+
+
+def _build_forum_topics_request(entity, tid):
+    from telethon.tl.functions.messages import GetForumTopicsByIDRequest
+    return GetForumTopicsByIDRequest(peer=entity, topics=[tid])
+
+
+async def fetch_room_info_telethon(client, chat_id, topic_id, allowed_chats, cache,
+                                   *, emoji_cache=None, ttl_s=120.0, error_ttl_s=30.0):
+    """Read-only Telethon lookup for a single allowed group/supergroup and optional topic."""
+    try:
+        cid = int(chat_id)
+        tid = int(topic_id or 0)
+    except (TypeError, ValueError):
+        return {'ok': False, 'error': 'invalid_id'}
+    if cid >= 0 or tid < 0:
+        return {'ok': False, 'error': 'invalid_scope'}
+    if allowed_chats and cid not in allowed_chats:
+        return {'ok': False, 'error': 'forbidden'}
+
+    now = time.monotonic()
+    key = (cid, tid)
+    entry = cache.get(key)
+    if entry and now < entry['expires']:
+        return entry['data']
+
+    stale = entry['data'] if entry and entry['data'].get('ok') else None
+    try:
+        entity = await asyncio.wait_for(client.get_entity(cid), timeout=5)
+        chat_title = str(getattr(entity, 'title', '') or '')
+        is_forum = bool(getattr(entity, 'forum', False))
+        photo = getattr(entity, 'photo', None)
+        has_photo = bool(photo and getattr(photo, 'photo_id', None))
+        topic_title = ''
+        topic_icon = ''
+        topic_icon_color = None
+        topic_icon_emoji_id = None
+
+        if tid > 0 and is_forum:
+            res = await asyncio.wait_for(
+                client(_build_forum_topics_request(entity, tid)),
+                timeout=5,
+            )
+            topics = getattr(res, 'topics', None) or []
+            for t in topics:
+                if getattr(t, 'id', None) == tid:
+                    topic_title = str(getattr(t, 'title', '') or '')
+                    topic_icon_color = getattr(t, 'icon_color', None)
+                    topic_icon_emoji_id = getattr(t, 'icon_emoji_id', None)
+                    break
+            if topic_icon_emoji_id and emoji_cache is not None:
+                topic_icon = await _resolve_custom_emoji_alt(client, topic_icon_emoji_id, emoji_cache)
+
+        data = {
+            'ok': True,
+            'chat_id': cid,
+            'topic_id': tid,
+            'chat_title': chat_title,
+            'is_forum': is_forum,
+            'has_photo': has_photo,
+            'topic_title': topic_title,
+            'topic_icon': topic_icon,
+            'topic_icon_color': topic_icon_color if isinstance(topic_icon_color, int) else None,
+        }
+        cache[key] = {'data': data, 'expires': now + max(5.0, float(ttl_s))}
+        return data
+    except Exception as exc:
+        log.warning('Room info lookup failed (%s)', type(exc).__name__)
+        result = stale if stale is not None else {'ok': False, 'error': 'lookup_failed'}
+        cache[key] = {'data': result, 'expires': now + max(5.0, float(error_ttl_s))}
+        return result
+
+
+async def start_room_info_server(client, sock_path, allowed_chats, db_path, *, ttl_s=120.0):
+    """Serve read-only room metadata over a 0600 Unix domain socket."""
+    path = Path(sock_path)
+    if path.is_symlink():
+        raise ValueError('Refusing symlink room_info socket')
+    path.parent.mkdir(mode=0o700, exist_ok=True)
+    if path.exists():
+        path.unlink(missing_ok=True)
+    cache = {}
+    emoji_cache = {}
+    sem = asyncio.Semaphore(4)
+
+    async def handle_conn(reader, writer):
+        try:
+            raw = await asyncio.wait_for(reader.readline(), timeout=3)
+            if not raw or len(raw) > 1024:
+                resp = {'ok': False, 'error': 'bad_request'}
+            else:
+                req = json.loads(raw.decode('utf-8', errors='replace'))
+                if not isinstance(req, dict) or req.get('op') != 'room_info':
+                    resp = {'ok': False, 'error': 'unsupported_op'}
+                else:
+                    eff_allowed = set(allowed_chats or ()) | set(_relay_chats(db_path))
+                    async with sem:
+                        resp = await fetch_room_info_telethon(
+                            client,
+                            req.get('chat_id'),
+                            req.get('topic_id', 0),
+                            eff_allowed,
+                            cache,
+                            emoji_cache=emoji_cache,
+                            ttl_s=ttl_s,
+                        )
+            writer.write((json.dumps(resp, ensure_ascii=False) + '\n').encode('utf-8'))
+            await asyncio.wait_for(writer.drain(), timeout=3)
+        except Exception:
+            try:
+                writer.write(b'{"ok":false,"error":"internal"}\n')
+                await asyncio.wait_for(writer.drain(), timeout=2)
+            except Exception:
+                pass
+        finally:
+            try:
+                writer.close()
+                await writer.wait_closed()
+            except Exception:
+                pass
+
+    server = await asyncio.start_unix_server(handle_conn, path=str(path))
+    os.chmod(path, 0o600)
+    return server
 
 
 def main():

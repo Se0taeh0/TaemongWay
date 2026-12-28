@@ -143,6 +143,22 @@ def attach(r,uid,chat,topic,files):
                          [(uid,i,chat,topic,p.name,data) for i,(p,data) in enumerate(files)])
 
 
+def wait_for_media(r, uid, stop, *, timeout=65):
+    """Report only confirmed sends as complete. Leave pending rows with the worker."""
+    deadline = time.monotonic() + timeout
+    while True:
+        with r._db_lock:
+            rows = r.DB.execute(
+                'select name,state from media_out where uid=? order by seq', (uid,)
+            ).fetchall()
+        rejected = [name for name, state in rows if state == 'failed']
+        if rows and all(state in ('done', 'failed', 'unknown') for _, state in rows):
+            return rejected, any(state == 'unknown' for _, state in rows)
+        remaining = deadline - time.monotonic()
+        if remaining <= 0 or r._draining.is_set() or stop.wait(min(0.5, remaining)):
+            return rejected, True
+
+
 def pump(r,tg):
     # Single consumer. Never acquire the model's room lock or hold DB across I/O.
     from pathlib import Path

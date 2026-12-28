@@ -46,6 +46,164 @@ class GatewayOptimizations(unittest.TestCase):
                     stdin=json.dumps({'tool_name': 'Bash', 'tool_input': {'command': risky_cmd}}))
             self.assertEqual(json.loads(p.stdout)['hookSpecificOutput']['permissionDecision'], 'deny', risky_cmd)
 
+    def test_owner_guard_unifies_dev_access_while_blocking_secrets_and_destructive(self):
+        # Owner mode allows normal shell commands (redirects, pipes, git commit, libreoffice) and repo edits/dotfiles
+        for ok_cmd in ('git commit -m "ok"', 'echo hi > /tmp/x && cat /tmp/x', 'libreoffice --headless --convert-to pdf a.docx'):
+            p = cli('core/guard.py', '--owner', str(root / 'missing'), '-2:503',
+                    stdin=json.dumps({'tool_name': 'Bash', 'tool_input': {'command': ok_cmd}}))
+            self.assertEqual(p.returncode, 0, p.stderr)
+            self.assertFalse(p.stdout, f'expected owner auto-allow for: {ok_cmd}')
+        for ok_file_req in (
+            {'tool_name': 'Write', 'tool_input': {'file_path': 'relay.py'}},
+            {'tool_name': 'Read', 'tool_input': {'file_path': '.gitignore'}},
+            {'tool_name': 'Read', 'tool_input': {'file_path': '/tmp/any_export.pdf'}},
+        ):
+            p = cli('core/guard.py', '--owner', str(root / 'missing'), '-2:503', str(root),
+                    stdin=json.dumps(ok_file_req))
+            self.assertEqual(p.returncode, 0, p.stderr)
+            self.assertFalse(p.stdout, f'expected owner file auto-allow for: {ok_file_req}')
+        # Owner mode STILL blocks secrets and destructive commands
+        for bad_cmd in ('rm -rf /', 'cat data/relay.env', 'echo $NOTION_TOKEN', 'systemctl --user restart taemong-gateway.service'):
+            p = cli('core/guard.py', '--owner', str(root / 'missing'), '-2:503',
+                    stdin=json.dumps({'tool_name': 'Bash', 'tool_input': {'command': bad_cmd}}))
+            self.assertEqual(json.loads(p.stdout)['hookSpecificOutput']['permissionDecision'], 'deny', bad_cmd)
+        for bad_file in ('data/relay.env', 'data/state.db', '.ssh/id_ed25519', '.codex/auth.json', 'data/vault.enc'):
+            p = cli('core/guard.py', '--owner', str(root / 'missing'), '-2:503', str(root),
+                    stdin=json.dumps({'tool_name': 'Read', 'tool_input': {'file_path': bad_file}}))
+            self.assertEqual(json.loads(p.stdout)['hookSpecificOutput']['permissionDecision'], 'deny', bad_file)
+
+    def test_claude_passes_owner_guard_only_for_owner_turns(self):
+        cmds = []
+        def fake_run(cmd, **kw):
+            cmds.append(cmd)
+            return subprocess.CompletedProcess(cmd, 0, json.dumps({'result': 'ok', 'session_id': '33333333-3333-3333-3333-333333333333'}), '')
+        with patch.object(r, 'claude_env', return_value={}), patch.object(r.control, 'run', side_effect=fake_run), \
+             patch.dict(r.CONF, shared_readonly_roots=['/tmp/ro_proj']):
+            r.run_claude('-2:502', 'hi', {'engine': 'claude', 'model': 'sonnet'}, 'note')
+            r.run_claude('-2:502', 'hi', {'engine': 'claude', 'model': 'sonnet', '_grant_level': r.room_access.WORK}, 'note')
+            r.run_claude('-2:502', 'hi', {'engine': 'claude', 'model': 'sonnet', 'scheduled': True}, 'note')
+        self.assertIn('--owner', str(cmds[0]))
+        self.assertNotIn('--readonly-roots', str(cmds[0]))
+        self.assertNotIn('--owner', str(cmds[1]))
+        self.assertIn('--readonly-roots', str(cmds[1]))
+        self.assertNotIn('--owner', str(cmds[2]))
+
+    def test_collaborator_four_zone_file_policy(self):
+        import guard
+        with tempfile.TemporaryDirectory() as td:
+            tdp = Path(td)
+            cur_ws = tdp / 'work' / '-2:555:owner-1'
+            other_ws = tdp / 'work' / '-2:556:owner-1'
+            ro_proj = tdp / 'projects'
+            home_priv = tdp / 'home_private'
+            for d in (cur_ws, other_ws, ro_proj, home_priv):
+                d.mkdir(parents=True)
+            (cur_ws / 'room.txt').write_text('ok')
+            (other_ws / 'other.txt').write_text('other')
+            (ro_proj / 'app.py').write_text('print(1)')
+            (ro_proj / 'secret.env').write_text('K=V')
+            (home_priv / 'diary.md').write_text('private')
+
+            # Zone 1: current room workspace -> Read & Write allowed
+            for tool in ('Read', 'Write'):
+                self.assertTrue(guard._check_file_tool(
+                    {'tool_name': tool, 'tool_input': {'file_path': str(cur_ws / 'room.txt')}},
+                    'missing', '-2:555', str(cur_ws), readonly_roots=[str(ro_proj)],
+                ))
+            # Zone 2: configured project folder -> Read allowed, Write denied, secret denied
+            self.assertTrue(guard._check_file_tool(
+                {'tool_name': 'Read', 'tool_input': {'file_path': str(ro_proj / 'app.py')}},
+                'missing', '-2:555', str(cur_ws), readonly_roots=[str(ro_proj)],
+            ))
+            self.assertFalse(guard._check_file_tool(
+                {'tool_name': 'Write', 'tool_input': {'file_path': str(ro_proj / 'app.py')}},
+                'missing', '-2:555', str(cur_ws), readonly_roots=[str(ro_proj)],
+            ))
+            self.assertFalse(guard._check_file_tool(
+                {'tool_name': 'Read', 'tool_input': {'file_path': str(ro_proj / 'secret.env')}},
+                'missing', '-2:555', str(cur_ws), readonly_roots=[str(ro_proj)],
+            ))
+            # Zone 3: another room's workspace -> prompts owner approval (with room-pair always-allow)
+            prompted = []
+            with patch.object(guard, '_prompt', side_effect=lambda s, rm, pay, **kw: (prompted.append((rm, pay, kw)), True)[1]):
+                self.assertTrue(guard._check_file_tool(
+                    {'tool_name': 'Read', 'tool_input': {'file_path': str(other_ws / 'other.txt')}},
+                    'sock', '-2:555', str(cur_ws), readonly_roots=[str(ro_proj)],
+                ))
+            self.assertEqual(len(prompted), 1)
+            self.assertEqual(prompted[0][0], '-2:555')
+            self.assertIn('다른방 -2:556:owner-1 Read', prompted[0][1])
+            self.assertIs(prompted[0][2].get('allow_always'), True)
+            # Scoped always-allow key permits ONLY that room pair, not a third room
+            r.kv_set('always_allow', json.dumps(['다른방:-2:555->-2:556:owner-1']))
+            self.addCleanup(lambda: r.kv_set('always_allow', '[]'))
+            self.assertTrue(r.confirm(self.t, '-2:555', '다른방 -2:556:owner-1 Read /x'))
+            old_wait = r.WAIT
+            r.WAIT = 0.05
+            try:
+                self.assertFalse(r.confirm(self.t, '-2:555', '다른방 -2:557:owner-1 Read /x'))
+            finally:
+                r.WAIT = old_wait
+            # Zone 4: owner HOME / personal folder -> denied without prompt
+            with patch.object(guard, '_prompt') as pr:
+                self.assertFalse(guard._check_file_tool(
+                    {'tool_name': 'Read', 'tool_input': {'file_path': str(home_priv / 'diary.md')}},
+                    'sock', '-2:555', str(cur_ws), readonly_roots=[str(ro_proj)],
+                ))
+                pr.assert_not_called()
+
+    def test_codex_rate_limit_detected_even_when_stderr_has_warning(self):
+        stdout_json = (
+            json.dumps({'type': 'error', 'message': "You've hit your usage limit. Upgrade to Pro (https://chatgpt.com/explore/pro), visit https://chatgpt.com/settings/usage to learn more."})
+            + '\n'
+            + json.dumps({'type': 'turn.failed', 'error': {'message': "You've hit your usage limit."}})
+            + '\n'
+        )
+        cp = subprocess.CompletedProcess(['codex'], 1, stdout_json, 'WARNING: minor startup notice\n')
+        with patch.object(r.control, 'run', return_value=cp):
+            with self.assertRaises(r.RateLimitError) as cm:
+                r.run_codex('-2:508', 'hi', {'engine': 'codex', 'model': 'gpt-6.3-astra'}, 'note')
+        self.assertIn('usage limit', str(cm.exception))
+
+    def test_owner_group_turn_receives_recent_peer_and_uncalled_owner_chatter(self):
+        topic = 558
+        room = f'-2:{topic}'
+        with patch.dict(r.CONF, mention_only_chats=[-2]):
+            # 1. Owner sends an uncalled message talking to Rolex -> must be saved to turns
+            uncalled_owner = {
+                'message_id': 1, 'chat': {'id': -2, 'type': 'supergroup'},
+                'is_topic_message': True, 'message_thread_id': topic,
+                'from': {'id': int(r.OWNER), 'is_bot': False, 'first_name': '소유자'},
+                'text': '@peer_bot 첫 화면 카드 3개로 줄여줘',
+            }
+            r.handle(self.t, uncalled_owner)
+            # 2. Peer bot status noise is ignored; real reply is kept
+            r.remember(room, '동료봇(@peer_bot)', '⏳ 도구 호출 후 응답 대기 중')
+            r.remember(room, '동료봇(@peer_bot)', '✅ 끝 · 1분 12초 · 도구 15회')
+            r.remember(room, '동료봇(@peer_bot)', '↪ 새 메시지를 반영해 이어갑니다.')
+            r.remember(room, '동료봇(@peer_bot)', '시안 2안으로 큰 칸 3개만 남겼습니다.')
+            r.remember(room, '참여자A', '맡기 누르기 전에 사진 볼 수 있게 하자')
+
+            seen_prompts = []
+            def fake_claude(rm, prompt, route, note):
+                seen_prompts.append((prompt, route.get('_delta_prompt', '')))
+                route['_result'] = '44444444-4444-4444-4444-444444444444'
+                return '확인했어!'
+
+            with patch.object(r, 'run_claude', side_effect=fake_claude):
+                # Fresh owner turn sees all non-noise group chatter
+                r.handle(self.t, msg('태몽아 동료봇이랑 얘기한 거 읽어봐', topic))
+                self.assertEqual(len(seen_prompts), 1)
+                self.assertIn('첫 화면 카드 3개로 줄여줘', seen_prompts[0][0])
+                self.assertIn('시안 2안으로 큰 칸 3개만 남겼습니다.', seen_prompts[0][0])
+                self.assertIn('맡기 누르기 전에 사진', seen_prompts[0][0])
+                self.assertNotIn('도구 호출 후 응답 대기 중', seen_prompts[0][0])
+                # New group message arrives before resumed owner turn -> injected via _delta_prompt too!
+                r.remember(room, '동료봇(@peer_bot)', '추가 합의: 입금 확인 알림 추가')
+                r.handle(self.t, msg('태몽아 방금 추가된 것도 확인해봐', topic))
+                self.assertEqual(len(seen_prompts), 2)
+                self.assertIn('입금 확인 알림 추가', seen_prompts[1][1])
+
     def test_relaxed_attachment_extra_roots_blocks_sensitive(self):
         with tempfile.TemporaryDirectory() as td:
             home = Path(td)
@@ -263,24 +421,40 @@ class GatewayOptimizations(unittest.TestCase):
         self.assertNotIn(r.control.STEER_ACK, str(t.events))
         self.assertNotIn('지금 하던 작업을 멈추고 있어요', str(t.events))
 
-    def test_background_subagents_ratio_and_nonblocking_chat(self):
+    def test_subagent_only_quota_switches_to_gemini(self):
+        import time
+        room = '-2:536'
+        conf = {'choices': [{'engine': 'codex'}, {'engine': 'agy'}]}
+        for result, fallback in [(r.RateLimitError('limit'), True),
+                                 ('[GPT_IMAGE_QUOTA]\n01 완료, 02 남음', True),
+                                 (r.AuthError('auth'), False), (RuntimeError('other'), False)]:
+            with self.subTest(result=result), patch.dict(r.CONF, conf), \
+                 patch.dict(r.subagents._engine_cooldown, {}, clear=True), \
+                 patch.object(r, 'run_codex', side_effect=[result]) as gpt, \
+                 patch.object(r, 'run_agy', return_value='완료') as gemini:
+                r.subagents.spawn(Telegram(), room, {}, name='그림', content='생성')
+                deadline = time.monotonic() + 3
+                while r.subagents.active_count(r.scope(room)) and time.monotonic() < deadline:
+                    time.sleep(0.01)
+                self.assertFalse(r.subagents.active_count(r.scope(room)))
+                gpt.assert_called_once()
+                self.assertEqual(gemini.call_count, int(fallback))
+                if isinstance(result, str):
+                    self.assertIn('01 완료, 02 남음', gemini.call_args.args[1])
+                    self.assertFalse(r.subagents._is_cooled('codex'))
+
+    def test_background_subagents_gpt_first_and_nonblocking_chat(self):
         import threading
-        # 1. Exact Gemini-priority allocation ratios: 1->1:0, 2->1:1, 3->2:1, 4->2:2, 5->3:2
         dual_conf = {'choices': [{'engine': 'agy', 'model': 'gemini-helium-medium'}, {'engine': 'codex', 'model': 'gpt-6.2-sol'}]}
         with patch.dict(r.CONF, dual_conf):
-            for n, exp_g, exp_c in ((1, 1, 0), (2, 1, 1), (3, 2, 1), (4, 2, 2), (5, 3, 2)):
-                plan = r.subagents.allocate(n)
-                self.assertEqual(len(plan), n)
-                self.assertEqual(sum(1 for e, _ in plan if e == 'agy'), exp_g, n)
-                self.assertEqual(sum(1 for e, _ in plan if e == 'codex'), exp_c, n)
-                self.assertEqual(plan[0][0], 'agy')
-                self.assertIn('helium', plan[0][1])
-                if exp_c:
-                    self.assertEqual(plan[1], ('codex', 'gpt-6.2-sol'))
-            # Sequential single spawns alternate Gemini -> GPT -> Gemini
-            self.assertEqual(r.subagents.allocate(1, {'agy': 0, 'codex': 0})[0][0], 'agy')
-            self.assertEqual(r.subagents.allocate(1, {'agy': 1, 'codex': 0})[0][0], 'codex')
-            self.assertEqual(r.subagents.allocate(1, {'agy': 1, 'codex': 1})[0][0], 'agy')
+            with patch.dict(r.subagents._engine_cooldown, {}, clear=True):
+                for n in range(1, 7):
+                    self.assertEqual(r.subagents.allocate(n, {'codex': 5, 'agy': 0}),
+                                     [('codex', 'gpt-6.2-sol')] * n)
+                r.subagents._mark_cooldown('codex')
+                self.assertEqual(r.subagents.allocate(2), [('agy', 'gemini-helium-medium')] * 2)
+                r.subagents._engine_cooldown['codex'] = 0
+                self.assertEqual(r.subagents.allocate(1)[0][0], 'codex')
 
         # 2. Tool parser accepts tasks array and single content
         parsed_batch = r.parse_tool_call(json.dumps({
@@ -365,8 +539,8 @@ class GatewayOptimizations(unittest.TestCase):
             r.subagents.stop_all()
 
         self.assertEqual(len(worker_calls), 3)
-        self.assertEqual(sum(1 for e, _, _ in worker_calls if e == 'agy'), 2)
-        self.assertEqual(sum(1 for e, _, _ in worker_calls if e == 'codex'), 1)
+        self.assertEqual(sum(1 for e, _, _ in worker_calls if e == 'agy'), 0)
+        self.assertEqual(sum(1 for e, _, _ in worker_calls if e == 'codex'), 3)
         self.assertTrue(all(bg for _, _, bg in worker_calls))
         self.assertIn('완료! (', str(t.events))
 
@@ -694,7 +868,7 @@ class GatewayOptimizations(unittest.TestCase):
         t = Telegram()
         dual_conf = {'choices': [{'engine': 'agy', 'model': 'gemini-helium-medium'}, {'engine': 'codex', 'model': 'gpt-6.2-sol'}]}
         with patch.dict(r.CONF, dual_conf), \
-             patch.object(r, 'run_agy', return_value=report_b2), \
+             patch.object(r, 'run_codex', return_value=report_b2), \
              patch.object(r, '_upload_artifact', side_effect=fake_upload):
             r.subagents.spawn(t, room, {'engine': 'claude', 'model': 'sonnet'}, name='클립 검수', content='검수해줘')
             deadline = time.monotonic() + 5.0
@@ -707,9 +881,26 @@ class GatewayOptimizations(unittest.TestCase):
         # 1b. When running against real TG, media goes into durable media_out queue for album/retry delivery
         class DummyRealTG(r.TG):
             def __init__(self):
-                pass
+                self.reports = []
+                self.documents = []
             def call(self, method, **kw):
+                if method == 'sendMessage':
+                    self.reports.append(kw['text'])
                 return {'ok': True, 'result': {'message_id': 999}}
+            def album(self, chat, topic, files):
+                return {'ok': True, 'result': [{'message_id': i + 1} for i, _ in enumerate(files)]}
+            def upload(self, method, field, path, **kw):
+                self.documents.append((path.name, kw['_data']))
+                if path.name == 'rejected.pdf':
+                    return {'ok': False, 'error_code': 400}
+                return {'ok': True, 'result': {'message_id': 999}}
+
+        def pump_until_done(tg):
+            deadline = time.monotonic() + 5.0
+            while r.subagents.active_count(r.scope(room)) > 0 and time.monotonic() < deadline:
+                r.delivery.pump(r, tg)
+                time.sleep(0.05)
+            self.assertEqual(r.subagents.active_count(r.scope(room)), 0)
 
         rtg = DummyRealTG()
         with patch.dict(r.CONF, dual_conf), \
@@ -717,10 +908,35 @@ class GatewayOptimizations(unittest.TestCase):
              patch.object(r, 'run_codex', return_value=report_b2):
             r.subagents.spawn(rtg, room, {'engine': 'claude', 'model': 'sonnet'}, name='클립 큐 검수', content='검수해줘')
             deadline = time.monotonic() + 5.0
-            while r.subagents.active_count(r.scope(room)) > 0 and time.monotonic() < deadline:
+            while time.monotonic() < deadline:
+                with r._db_lock:
+                    queued = r.DB.execute("SELECT name FROM media_out WHERE state='ready' ORDER BY seq").fetchall()
+                if queued:
+                    break
                 time.sleep(0.05)
-        queued = [row[0] for row in r.DB.execute("SELECT name FROM media_out WHERE state='ready' ORDER BY seq").fetchall()]
-        self.assertEqual(queued, ['sheet_k08.png', 'sheet_k14.png', 'sheet_k15.png', 'cut 01.png'])
+            self.assertEqual([row[0] for row in queued], ['sheet_k08.png', 'sheet_k14.png', 'sheet_k15.png', 'cut 01.png'])
+            self.assertFalse(any('클립 큐 검수 완료' in report for report in rtg.reports))
+            pump_until_done(rtg)
+        self.assertTrue(any('클립 큐 검수 완료' in report for report in rtg.reports))
+
+        pdf = b'%PDF-1.4\nfixture\n'
+        with tempfile.TemporaryDirectory(dir='/tmp') as tmp:
+            tmp_path = Path(tmp) / 'temp report.pdf'
+            tmp_path.write_bytes(pdf)
+            room_path = ws / 'rejected.pdf'
+            room_path.write_bytes(pdf)
+            secret_path = Path(tmp) / 'relay.env'
+            secret_path.write_text('TOKEN=123')
+            report = f'[임시 문서]({tmp_path})\nMEDIA: {room_path}\nMEDIA:{secret_path}'
+            with patch.dict(r.CONF, dual_conf), \
+                 patch.object(r, 'run_agy', return_value=report), \
+                 patch.object(r, 'run_codex', return_value=report):
+                r.subagents.spawn(rtg, room, {'engine': 'claude', 'model': 'sonnet'}, name='문서 검수', content='검수해줘')
+                pump_until_done(rtg)
+        self.assertEqual(rtg.documents, [('temp report.pdf', pdf), ('rejected.pdf', pdf)])
+        self.assertTrue(any('문서 검수 첨부 실패' in report and '보안 경로 차단' in report
+                            and '첨부 전송 실패: rejected.pdf' in report for report in rtg.reports))
+        self.assertEqual(r.subagents._recent[r.scope(room)][-1]['state'], '첨부 실패')
 
         # 2. Directory fallback when subagent writes only a folder name and zero file paths
         out_dir = ws / 'fix07_jump'
@@ -741,7 +957,6 @@ class GatewayOptimizations(unittest.TestCase):
         # 3. Link normalization + clean stripping of dangling empty attachment labels
         norm = r.subagents._normalize_media_links(
             f'- 첨부: [시트](sandbox:file://{clips / "sheet_k08.png"})\n- 새 그림: [컷]({clips / "sheet_k14.png"})\n본문 유지',
-            ws, (r.HOME, r.Path('/tmp')),
         )
         clean_txt, clean_paths = r.relay_media.prepare_partial(norm, ws, r.SECRET, extra_roots=(r.HOME, r.Path('/tmp')), owner_mode=True)
         self.assertEqual(len(clean_paths), 2)
@@ -793,12 +1008,12 @@ class GatewayOptimizations(unittest.TestCase):
                                  'choices': [{'engine': 'codex', 'model': 'gpt-5'}],
                                  'subagent_models': {}}):
             self.assertEqual(r.subagents.allocate(2), [('codex', 'gpt-5')] * 2)
-        # Dual agy+codex user keeps Gemini-priority alternating ratio
+        # Dual agy+codex user prefers GPT
         with patch.dict(r.CONF, {'default': {'engine': 'codex', 'model': 'gpt-6.3-astra'},
                                  'choices': [{'engine': 'codex', 'model': 'gpt-6.3-astra'},
                                              {'engine': 'agy', 'model': 'gemini-4-neon-medium'}],
                                  'subagent_models': {'agy': 'gemini-helium-medium', 'codex': 'gpt-6.2-sol'}}):
-            self.assertEqual([e for e, _ in r.subagents.allocate(3)], ['agy', 'codex', 'agy'])
+            self.assertEqual([e for e, _ in r.subagents.allocate(3)], ['codex'] * 3)
 
     def test_korean_2bulsik_slash_command_aliases(self):
         cases = [

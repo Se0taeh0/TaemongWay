@@ -88,7 +88,7 @@ def claude_tools(room, route):
         'web': 'WebSearch,WebFetch',
         'inspect': 'Read,Glob,Grep',
         'research': 'Read,Glob,Grep,WebSearch,WebFetch',
-        'work': 'Read,Write,Edit,Glob,Grep,WebSearch,WebFetch',
+        'work': 'Read,Write,Edit,Glob,Grep,Bash,WebSearch,WebFetch',
         'develop': 'Read,Write,Edit,Glob,Grep,Bash,WebSearch,WebFetch',
     }[r._native_access(room, route)]
 
@@ -96,8 +96,17 @@ def claude_tools(room, route):
 def run_claude(room, prompt, route, note, on_chunk=None):
     tools = claude_tools(room, route)
     cwd = r.work_dir(room, route)
-    settings = r.hook_settings(room)
-    guard = shlex.join(['/usr/bin/python3', '-I', '-B', str(r.BASE / 'core/guard.py'), str(r.SOCK), room, str(cwd)])
+    is_owner = r.is_owner_route(route)
+    settings = r.hook_settings(room, owner=is_owner)
+    guard_argv = ['/usr/bin/python3', '-I', '-B', str(r.BASE / 'core/guard.py')]
+    if is_owner:
+        guard_argv.append('--owner')
+    else:
+        ro_roots = [str(p) for p in (r.CONF.get('shared_readonly_roots') or ()) if isinstance(p, str) and p.strip()]
+        if ro_roots:
+            guard_argv.extend(['--readonly-roots', os.pathsep.join(ro_roots)])
+    guard_argv.extend([str(r.SOCK), room, str(cwd)])
+    guard = shlex.join(guard_argv)
     settings['hooks']['PreToolUse'].append({
         'matcher': '^(Read|Write|Edit|Glob|Grep)$',
         'hooks': [{'type': 'command', 'command': guard + ' || exit 2', 'timeout': 630}],
@@ -113,9 +122,7 @@ def run_claude(room, prompt, route, note, on_chunk=None):
     if persist_note and (not is_resume or not same_note):
         r.kv_set('notehash:' + r.scope(room), nh)
     cb = on_chunk if on_chunk is not None else getattr(r.meter, 'on_chunk', None)
-    allow_mcp = (r.CONF.get('claude_allow_mcp', True) is not False
-                 and not route.get('scheduled') and not route.get('ephemeral_guest')
-                 and route.get('_grant_level') is None)
+    allow_mcp = r.CONF.get('claude_allow_mcp', True) is not False and is_owner
     mcp_flags = [] if allow_mcp else ['--setting-sources', '', '--strict-mcp-config']
     partial_flags = ['--include-partial-messages'] if cb is not None else []
     cmd = ['claude', '-p', '--safe-mode', *fmt, *partial_flags, '--model', route['model'],
@@ -325,7 +332,8 @@ def run_codex(room, prompt, route, note, on_chunk=None):
         completed = False
         completion = {}
         truncated_ids = set()
-        for line in p.stdout.splitlines():
+        codex_errors = []
+        for line in _txt(getattr(p, 'stdout', '')).splitlines():
             try:
                 ev = json.loads(line)
             except Exception:
@@ -333,9 +341,18 @@ def run_codex(room, prompt, route, note, on_chunk=None):
             if not isinstance(ev, dict):
                 continue
             _count_codex_truncation(ev, truncated_ids)
-            if not ephemeral and ev.get('type') == 'thread.started' and ev.get('thread_id'):
+            ev_type = ev.get('type')
+            if ev_type == 'error' and ev.get('message'):
+                codex_errors.append(str(ev['message']))
+            elif ev_type == 'turn.failed':
+                err_obj = ev.get('error')
+                if isinstance(err_obj, dict) and err_obj.get('message'):
+                    codex_errors.append(str(err_obj['message']))
+                elif err_obj:
+                    codex_errors.append(str(err_obj))
+            if not ephemeral and ev_type == 'thread.started' and ev.get('thread_id'):
                 started = ev['thread_id']
-            if ev.get('type') == 'turn.completed':
+            if ev_type == 'turn.completed':
                 completed = True
                 if ev.get('usage') or not completion:
                     completion = ev
@@ -355,17 +372,19 @@ def run_codex(room, prompt, route, note, on_chunk=None):
     if not text or (isinstance(p.returncode, int) and p.returncode):
         err_stderr = _txt(getattr(p, 'stderr', ''))
         err_stdout = _txt(getattr(p, 'stdout', ''))
-        err_txt = err_stderr + '\n' + err_stdout
-        err_scan = err_stderr if err_stderr.strip() else err_stdout[-1000:]
+        err_events = '\n'.join(codex_errors)
+        err_parts = [part for part in (err_events, err_stderr) if part and part.strip()]
+        err_scan = '\n'.join(err_parts) if err_parts else err_stdout[-1000:]
+        err_brief = (err_events or err_stderr.strip() or err_stdout[-400:])[-400:]
         if r.EXPIRED_PAT.search(err_scan):
             raise r.AuthError('OAuth session expired')
         if r.RATE_PAT.search(err_scan):
-            raise r.RateLimitError(err_scan[-200:])
+            raise r.RateLimitError(err_brief[-200:])
         if r.AUTH_PAT.search(err_scan):
-            raise r.AuthError(err_scan[-200:])
+            raise r.AuthError(err_brief[-200:])
         if p.returncode == 0 and not text:
             raise r.EmptyResponseError('codex empty response')
-        raise RuntimeError(f'codex 실패 (exit {p.returncode}): {err_txt[-400:]}')
+        raise RuntimeError(f'codex 실패 (exit {p.returncode}): {err_brief}')
     if completed:
         route['_result'] = started or sid
     return text

@@ -102,7 +102,7 @@ class Integration(unittest.TestCase):
             for mid in (5,5):
                 self.send('@relaybot 안녕',-2,617,33,True,mid)
             f.assert_called_once()
-            self.send('@relaybot 안녕',-2,617,33,True,6)
+            self.send('@relaybot 확인',-2,617,33,True,6)
             self.assertEqual(f.call_count,2)
             owner.assert_not_called()
             replies=[kw for method,kw in self.t.events if method=='sendMessage']

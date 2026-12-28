@@ -480,7 +480,18 @@ def handle(tg,msg):
         r.command(tg,room,txt)
         return
     if not room:
-        if str((msg.get('from') or {}).get('id'))==r.OWNER:return
+        if str((msg.get('from') or {}).get('id'))==r.OWNER:
+            chat_obj = msg.get('chat') or {}
+            cid = chat_obj.get('id')
+            if (cid is not None and str(cid) in r.allowed_chats_set()
+                    and chat_obj.get('type') in ('group', 'supergroup')):
+                txt = (msg.get('text') or msg.get('caption') or '').strip()
+                if txt and not txt.startswith('/'):
+                    tid = (msg.get('message_thread_id') or 0) if msg.get('is_topic_message') else 0
+                    sender = msg.get('from') or {}
+                    sp = ' '.join(x for x in (sender.get('first_name'), sender.get('last_name')) if x) or sender.get('username') or '소유자'
+                    r.remember(f'{cid}:{tid}', sp, r.redact_chat(txt))
+            return
         if op in ('/mode','/grant','/grants','/write','/rollback','/diff','/check','/inspect'):return
         return r.original_handle(tg,msg)
     with lock,db:

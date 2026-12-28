@@ -1,4 +1,4 @@
-"""Non-blocking background subagent runner with Gemini-priority alternating allocation."""
+"""Non-blocking background subagent runner with GPT-first allocation."""
 import re
 import threading
 import time
@@ -30,9 +30,9 @@ def init(relay):
 
 
 def _available_engines():
-    """Return configured engines in priority order, preserving Gemini-priority when available."""
+    """Return configured engines in priority order, preferring GPT."""
     if not r or not isinstance(getattr(r, 'CONF', None), dict):
-        return ['agy', 'codex']
+        return ['codex', 'agy']
     conf = r.CONF
     configured = set()
     dflt = conf.get('default')
@@ -44,31 +44,13 @@ def _available_engines():
     for eng in (conf.get('subagent_models') or {}):
         if eng:
             configured.add(str(eng))
-    known = [e for e in ('agy', 'codex', 'claude') if e in configured]
+    known = [e for e in ('codex', 'agy', 'claude') if e in configured]
     if not known:
-        return ['agy', 'codex']
-    # Preserve Gemini-priority alternating with Codex whenever both are configured.
+        return ['codex', 'agy']
+    # Use Gemini as the quota fallback for GPT.
     if 'agy' in known and 'codex' in known:
-        return ['agy', 'codex']
+        return ['codex', 'agy']
     return known
-
-
-def _failover_engines():
-    if not r or not isinstance(getattr(r, 'CONF', None), dict):
-        return ('codex', 'agy', 'claude')
-    conf = r.CONF
-    configured = set()
-    dflt = conf.get('default')
-    if isinstance(dflt, dict) and dflt.get('engine'):
-        configured.add(str(dflt['engine']))
-    for ch in (conf.get('choices') or ()):
-        if isinstance(ch, dict) and ch.get('engine'):
-            configured.add(str(ch['engine']))
-    for eng in (conf.get('subagent_models') or {}):
-        if eng:
-            configured.add(str(eng))
-    ordered = tuple(e for e in ('codex', 'agy', 'claude') if e in configured)
-    return ordered or ('codex', 'agy', 'claude')
 
 
 def model_for(engine):
@@ -157,30 +139,11 @@ def _fmt_dur(seconds):
 
 
 def allocate(count, active_counts=None):
-    """Allocate configured engines cleanly (Gemini-priority alternating with Codex when both exist;
-    single-engine setups use their configured engine directly without failing on missing CLIs)."""
+    """Keep every task on GPT while quota is available, regardless of load."""
     n = max(1, min(MAX_BATCH, int(count)))
     pool = _available_engines()
-    if len(pool) == 1:
-        eng = pool[0]
-        return [(eng, model_for(eng))] * n
-    if n == 1 and isinstance(active_counts, dict):
-        eng = min(pool, key=lambda e: int(active_counts.get(e, 0)))
-        return [(eng, model_for(eng))]
-    plan = []
-    for i in range(n):
-        eng = pool[i % len(pool)]
-        plan.append((eng, model_for(eng)))
-    return plan
-
-
-def _active_counts(scope):
-    counts = {e: 0 for e in _available_engines()}
-    with _lock:
-        for info in _jobs.values():
-            if info['scope'] == scope and info['state'] == 'running':
-                counts[info['engine']] = counts.get(info['engine'], 0) + 1
-    return counts
+    eng = next((e for e in pool if not _is_cooled(e)), pool[0])
+    return [(eng, model_for(eng))] * n
 
 
 def active_count(scope=None):
@@ -252,31 +215,10 @@ _DIR_TOKEN_RE = re.compile(
 _TEMP_MEDIA_RE = re.compile(r'^(?:frame[_-]?\d|tmp|temp|thumb|_)', re.I)
 
 
-def _normalize_media_links(text, ws, extra_roots):
+def _normalize_media_links(text):
     if not text:
         return text
-    # Normalize sandbox:file:///... and file://localhost/... and file:///...
-    text = re.sub(
-        r'(!?\[[^\]\n]*\])\(sandbox:file://(?:localhost)?(/[^)\n]+)\)',
-        r'\1(sandbox:\2)',
-        text,
-    )
-    text = re.sub(
-        r'(!?\[[^\]\n]*\])\(file://(?:localhost)?(/[^)\n]+)\)',
-        r'\1(sandbox:\2)',
-        text,
-    )
-    # Normalize markdown links with plain absolute path: [img](/abs/path.png)
-    def _abs_md(m):
-        raw_p = m.group(2).strip()
-        try:
-            p = r.Path(raw_p)
-            if p.suffix.lower() in _MEDIA_EXTS and p.is_file():
-                return f'{m.group(1)}(sandbox:{raw_p})'
-        except OSError:
-            pass
-        return m.group(0)
-    text = re.sub(r'(!?\[[^\]\n]*\])\((/[^)\n]+)\)', _abs_md, text)
+    text = r.relay_media.normalize_file_links(text, allow_absolute=True)
     # Bare file:///path.ext not already inside (...)
     text = re.sub(
         r'(?<!\()file://(?:localhost)?(/[^\s`"\'<>()\[\],;]+?\.(?:' + _MEDIA_EXT_ALT + r'))(?=$|[\s`"\'<>()\[\],;])',
@@ -383,12 +325,8 @@ def _extract_mentioned_media(text, ws, extra_roots, secret, *, started_wall=0.0,
     return found
 
 
-def _deliver_subagent_media(tg, room, chat_id, thread_id, sub_route, attach_paths, info):
+def _deliver_subagent_media(tg, ws, extra_roots, chat_id, thread_id, attach_paths, info):
     """Validate and deliver subagent media via durable media_out queue (or direct retry in tests)."""
-    if not attach_paths:
-        return []
-    extra_roots = (r.work_dir(room, sub_route), r.HOME, r.Path('/tmp'))
-    ws = r.workspace(room)
     snapshots = []
     failed = []
     seen = set()
@@ -409,7 +347,7 @@ def _deliver_subagent_media(tg, room, chat_id, thread_id, sub_route, attach_path
             except Exception:
                 pass
     if not snapshots:
-        return failed
+        return failed, False
     use_queue = (
         hasattr(r, 'TG') and isinstance(tg, r.TG)
         and hasattr(r, 'delivery') and hasattr(r, 'DB') and hasattr(r, '_db_lock')
@@ -421,14 +359,16 @@ def _deliver_subagent_media(tg, room, chat_id, thread_id, sub_route, attach_path
             bg_uid = -(int(time.time() * 1000) * 1000 + (_media_uid_seq % 1000))
         try:
             r.delivery.attach(r, bg_uid, chat_id, thread_id, snapshots)
-            return failed
+            rejected, unconfirmed = r.delivery.wait_for_media(r, bg_uid, info['stop'])
+            return failed + rejected, unconfirmed
         except Exception as exc:
             try:
                 r.log.warning('bg subagent media queue failed id=%s err=%s', info.get('id'), type(exc).__name__)
             except Exception:
                 pass
+            return failed, True
     if not hasattr(r, '_upload_artifact'):
-        return failed + [p.name for p, _ in snapshots]
+        return failed + [p.name for p, _ in snapshots], False
     for p, data in snapshots:
         ok = False
         last_err = ''
@@ -454,7 +394,7 @@ def _deliver_subagent_media(tg, room, chat_id, thread_id, sub_route, attach_path
                 r.log.warning('bg subagent media upload failed id=%s file=%s err=%s', info.get('id'), p.name, last_err[:120])
             except Exception:
                 pass
-    return failed
+    return failed, False
 
 
 def _record_done(scope, info, status, result_text=''):
@@ -546,13 +486,8 @@ def _run_worker(tg, room, scope, info, prompt_body, batch_total, batch_idx):
             if bg_job.stop.is_set() or r._draining.is_set():
                 _record_done(scope, info, '중단')
                 return
-            eng, mod = info['engine'], info['model']
-            if _is_cooled(eng):
-                pool = _available_engines()
-                alt0 = next((cand for cand in pool if cand != eng and not _is_cooled(cand)), None)
-                if alt0:
-                    eng, mod = alt0, model_for(alt0)
-                    info['engine'], info['model'] = eng, mod
+            eng, mod = allocate(1)[0]
+            info['engine'], info['model'] = eng, mod
             tried = set()
             out = ''
             rmode = r.control.mode(room)
@@ -586,6 +521,10 @@ def _run_worker(tg, room, scope, info, prompt_body, batch_total, batch_idx):
                     '하위 서브에이전트를 다시 생성하지 말고, relay_tool JSON을 출력하지 마라. '
                     '같은 방식·경로 실패 재시도는 최대 3회(회당 10~15초)까지만 하고 안 되면 우회하거나 즉시 막힌 핵심 원인만 짧게 보고해라.'
                 )
+                if eng == 'codex':
+                    bg_rule += (' 이미지 생성·편집은 GPT 내장 이미지 도구를 사용해라. '
+                                '도구가 실제 생성 한도 소진을 명시하면 첫 줄에 [GPT_IMAGE_QUOTA]만 적고 '
+                                '이어서 완료 파일 경로와 남은 작업을 적어라. 인증·일반 오류에는 쓰지 마라.')
                 sub_note = base_note + profile + bg_rule
                 sub_prompt = (
                     f"[백그라운드 작업 #B{info['id']}: {info['title']}]\n{prompt_body[:6000]}\n\n"
@@ -594,6 +533,7 @@ def _run_worker(tg, room, scope, info, prompt_body, batch_total, batch_idx):
                     "- 생 URL 나열, 커밋 해시·파일명·코드 용어·테스트 세부 분해·긴 문단 불릿 금지. 결론·주의점·남은 결정만 자연스러운 한국어 반말로."
                 )
                 fn = r.engine_fn(eng)
+                image_quota = False
                 try:
                     out = fn(room, sub_prompt, sub_route, sub_note)
                     if r.parse_tool_call(out or '') is not None:
@@ -603,14 +543,19 @@ def _run_worker(tg, room, scope, info, prompt_body, batch_total, batch_idx):
                             sub_route,
                             sub_note,
                         )
+                    if eng == 'codex' and (out or '').strip().partition('\n')[0].strip() == '[GPT_IMAGE_QUOTA]':
+                        image_quota = True
+                        progress = out.strip().partition('\n')[2]
+                        prompt_body = ('[GPT 이미지 한도 소진] 완료 파일을 확인하고 미완료분만 생성해라.\n'
+                                       + progress[:1500] + '\n' + prompt_body)
+                        raise r.RateLimitError('GPT 이미지 생성 한도 소진')
                     info['engine'], info['model'] = eng, mod
                     break
-                except (r.RateLimitError, r.AuthError) as exc:
-                    _mark_cooldown(eng, str(exc))
-                    fb_pool = _failover_engines()
+                except r.RateLimitError as exc:
+                    if not image_quota:  # Image limits do not exhaust the text model.
+                        _mark_cooldown(eng, str(exc))
+                    fb_pool = _available_engines()
                     nxt = next((cand for cand in fb_pool if cand not in tried and not _is_cooled(cand)), None)
-                    if nxt is None:
-                        nxt = next((cand for cand in fb_pool if cand not in tried), None)
                     if nxt is None:
                         raise
                     eng, mod = nxt, model_for(nxt)
@@ -620,13 +565,15 @@ def _run_worker(tg, room, scope, info, prompt_body, batch_total, batch_idx):
                 return
             clean = r.redact_chat((out or '').strip()) or '(빈 결과)'
             ws = r.workspace(room)
-            extra_roots = (r.work_dir(room, sub_route), r.HOME, r.Path('/tmp'))
-            clean = _normalize_media_links(clean, ws, extra_roots)
+            extra_roots = r.owner_attachment_roots(room, sub_route)
+            clean = _normalize_media_links(clean)
             attach_paths = []
+            attachment_errors = []
             if re.search(r'(?m)^\s*MEDIA:|\]\(sandbox:', clean):
                 try:
                     clean, attach_paths = r.relay_media.prepare_partial(
-                        clean, ws, r.SECRET, extra_roots=extra_roots, owner_mode=True
+                        clean, ws, r.SECRET, extra_roots=extra_roots, owner_mode=True,
+                        failures=attachment_errors,
                     )
                     clean = clean or '첨부 파일'
                 except Exception as exc:
@@ -634,7 +581,8 @@ def _run_worker(tg, room, scope, info, prompt_body, batch_total, batch_idx):
                         r.log.warning('bg subagent prepare_partial failed id=%s err=%s', info.get('id'), type(exc).__name__)
                     except Exception:
                         pass
-                    attach_paths = []
+                    clean = '(첨부 처리 실패: 첨부 형식 오류)'
+                    attachment_errors.append('첨부 형식 오류')
             # Merge any tool artifacts generated during the subagent run
             for art in (getattr(r.meter, 'artifacts', ()) or ()):
                 s_art = str(art)
@@ -651,19 +599,30 @@ def _run_worker(tg, room, scope, info, prompt_body, batch_total, batch_idx):
             for ep in extra_media:
                 if ep not in attach_paths:
                     attach_paths.append(ep)
+            if len(attach_paths) > 10:
+                attachment_errors.append('첨부 가능 개수 초과')
+                clean += '\n일부 첨부는 개수 제한으로 보내지 못했어.'
+            failed_media, unconfirmed = _deliver_subagent_media(
+                tg, ws, extra_roots, chat_id, thread_id, attach_paths, info
+            )
+            if failed_media:
+                clean += f"\n첨부 전송 실패: {', '.join(failed_media[:5])}"
+            if unconfirmed:
+                clean += '\n첨부 전송 결과를 확인하지 못했어.'
+            if attachment_errors or failed_media:
+                status = '첨부 실패'
+            elif unconfirmed:
+                status = '첨부 전송 미확인'
+            else:
+                status = '완료'
             dur = _fmt_dur(time.monotonic() - info['started'])
             lbl = engine_label(info['engine'], info['model'])
             seq_tag = f' ({batch_idx}/{batch_total})' if batch_total > 1 else ''
-            header = f"✅ {lbl} · {dur} · {info['title']} 완료!{seq_tag}\n\n"
+            badge = '✅' if status == '완료' else '⚠️'
+            result_label = '완료!' if status == '완료' else status
+            header = f"{badge} {lbl} · {dur} · {info['title']} {result_label}{seq_tag}\n\n"
             _send_room(tg, chat_id, thread_id, header + clean)
-            if attach_paths:
-                failed_media = _deliver_subagent_media(tg, room, chat_id, thread_id, sub_route, attach_paths, info)
-                if failed_media:
-                    try:
-                        _send_room(tg, chat_id, thread_id, f"⚠️ 일부 첨부 전송 실패: {', '.join(failed_media[:5])}")
-                    except Exception:
-                        pass
-            _record_done(scope, info, '완료', clean)
+            _record_done(scope, info, status, clean)
     except r.control.Halt:
         _record_done(scope, info, '중단')
         try:
@@ -694,8 +653,7 @@ def _run_worker(tg, room, scope, info, prompt_body, batch_total, batch_idx):
 
 def spawn(tg, room, route, *, name='', content='', tasks=None):
     """Spawn 1..6 non-blocking background subagents for an owner room."""
-    if route and (route.get('_delegate_depth', 0) >= 1 or route.get('ephemeral_guest')
-                  or route.get('scheduled') or route.get('_grant_level') is not None):
+    if route and (route.get('_delegate_depth', 0) >= 1 or not r.is_owner_route(route)):
         return '[거부] 이 경로에서는 백그라운드 서브에이전트를 실행할 수 없어.'
     scope = r.scope(room)
     items = _normalize_tasks(name, content, tasks)
@@ -707,7 +665,7 @@ def spawn(tg, room, route, *, name='', content='', tasks=None):
     cur_active = active_count(scope)
     if cur_active + len(items) > MAX_ACTIVE_PER_ROOM:
         return f'[거부] 이 방 동시 백그라운드 서브에이전트 상한({MAX_ACTIVE_PER_ROOM}개) 초과 (현재 {cur_active}개 실행 중)'
-    plan = allocate(len(items), active_counts=_active_counts(scope))
+    plan = allocate(len(items))
     started_lines = []
     workers = []
     batch_total = len(items)
@@ -769,7 +727,7 @@ def status_report(room):
     else:
         lines.append('실행 중인 백그라운드 서브에이전트 없음')
     if recent:
-        lines.append('\n최근 완료')
+        lines.append('\n최근 결과')
         for item in reversed(recent[-5:]):
             lines.append(f"• #B{item['id']} [{item['state']}] · {engine_label(item['engine'], item['model'])} · {_fmt_dur(item['dur'])} · {item['title']}")
     lines.append('\n중단: /bg stop <번호> 또는 /bg stop all')

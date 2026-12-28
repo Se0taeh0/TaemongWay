@@ -104,7 +104,8 @@ class ResumeCompact(unittest.TestCase):
             text=tg.events[-1][1]['text']
             self.assertNotIn('32 / 30회',text)
             for part in ('자동 압축 켜짐','150,001 / 150,000 토큰','기준 도달','4,096 토큰'):
-                self.assertIn(part,text)
+                self.assertNotIn(part,text)
+                self.assertIn(part,r._room_usage(room))
             self.assertEqual(r.db_get_session(room,'codex'),sid)
             r.kv_set('compact_fail:'+key,r.time.time())
             self.assertIn('압축 실패',r._room_usage(room))

@@ -150,6 +150,15 @@ def _peer_default(r, room, uid):
     return None
 
 
+def group_work(r, room):
+    chat = str(room).partition(':')[0]
+    if not re.fullmatch(r'-[0-9]+', chat):
+        return False
+    if (getattr(r, 'CONF', None) or {}).get('shared_room_default_work') is True:
+        return True
+    return r.kv_get('group-work:' + chat) == '1'
+
+
 def get_level(r, room, uid, *, is_bot=False):
     """Return permission level (0..3) for uid in room."""
     if uid is None:
@@ -164,6 +173,8 @@ def get_level(r, room, uid, *, is_bot=False):
             return max(NONE, min(FULL, entry['level']))
         if isinstance(entry, int):
             return max(NONE, min(FULL, entry))
+    if group_work(r, room):
+        return WORK
     if is_bot and _peer_default(r, room, uid_s):
         return CHAT
     if not is_bot and (getattr(r, 'CONF', None) or {}).get('default_human_chat') is True:
@@ -176,7 +187,7 @@ def set_level(r, room, uid, level, *, label='', is_bot=False):
     lv = max(NONE, min(FULL, int(level)))
     uid_s = str(uid)
     mapping = _load_map(r, room)
-    has_default = bool((is_bot and _peer_default(r, room, uid_s))
+    has_default = bool(group_work(r, room) or (is_bot and _peer_default(r, room, uid_s))
                        or (not is_bot and (getattr(r, 'CONF', None) or {}).get('default_human_chat') is True))
     if lv == NONE and not has_default:
         mapping.pop(uid_s, None)
@@ -196,7 +207,8 @@ def set_level(r, room, uid, level, *, label='', is_bot=False):
 def list_grants(r, room):
     chat = str(room).split(':', 1)[0]
     merged = {}
-    pr = (getattr(r, 'CONF', None) or {}).get('peer_rooms') or {}
+    shared = group_work(r, room)
+    pr = {} if shared else (getattr(r, 'CONF', None) or {}).get('peer_rooms') or {}
     for k in (chat, str(room)):
         peers = pr.get(k)
         if isinstance(peers, dict):
@@ -206,7 +218,7 @@ def list_grants(r, room):
         for uid_s, entry in _load_map(r, candidate).items():
             if isinstance(entry, dict):
                 lv = int(entry.get('level', 0))
-                if lv == NONE:
+                if lv == NONE and not shared:
                     merged.pop(uid_s, None)
                 else:
                     merged[uid_s] = {
@@ -215,9 +227,11 @@ def list_grants(r, room):
                         'is_bot': bool(entry.get('is_bot')),
                         'source': '방 전체' if candidate.endswith(':0') and not str(room).endswith(':0') else '이 방',
                     }
-    if not merged:
+    if not merged and not shared:
         return '이 방에 부여된 권한이 없어.\n대상 메시지에 답장으로 "대화/작업/전체 권한 줘" 또는 `/grant 대화`를 써줘.'
     lines = ['🔐 이 방 권한 목록']
+    if shared:
+        lines.append('기본 권한 · 모든 참여자와 봇 · ' + describe(WORK))
     for uid_s, info in sorted(merged.items(), key=lambda kv: (-kv[1]['level'], kv[0])):
         kind = '🤖' if info['is_bot'] else '👤'
         lines.append(f"- {kind} {info['label']} ({uid_s}): {describe(info['level'])} [{info['source']}]")

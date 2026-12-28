@@ -15,6 +15,34 @@ class Grants(unittest.TestCase):
         self.guest = 434
         self.bot_uid = 888
 
+    def test_group_work_default(self):
+        self.values['group-work:-2'] = '1'
+        for room in ('-2:0', '-2:934', '-2:123'):
+            for bot in (False, True):
+                self.assertEqual(acl.get_level(r, room, self.guest, is_bot=bot), acl.WORK)
+            self.assertEqual(acl.get_level(r, room, r.OWNER), acl.FULL)
+        self.assertNotEqual(acl.get_level(r, '-20:934', self.guest), acl.WORK)
+        self.assertIn('모든 참여자와 봇', acl.list_grants(r, self.room))
+        acl.set_level(r, self.room, self.guest, acl.NONE)
+        self.assertEqual(acl.get_level(r, self.room, self.guest), acl.NONE)
+        self.assertEqual(acl.get_level(r, '-2:123', self.guest), acl.WORK)
+        self.assertEqual(r._native_access(self.room, {'_grant_level': acl.WORK}), 'work')
+        self.assertIn('sandbox_mode="workspace-write"', r.codex_flags(self.room, route={'_grant_level': acl.WORK}))
+        self.assertIn('features.shell_tool=true', r.codex_flags(self.room, route={'_grant_level': acl.WORK}))
+        self.assertIn('Bash', r.claude_tools(self.room, {'_grant_level': acl.WORK}))
+        self.assertIn('features.shell_tool=false', r.codex_flags(self.room, route={'_grant_level': acl.CHAT}))
+
+    def test_global_shared_room_default_work_applies_to_all_groups(self):
+        with patch.dict(r.CONF, shared_room_default_work=True):
+            for room in ('-2:0', '-2:934', '-20:0', '-99999:12'):
+                for bot in (False, True):
+                    self.assertEqual(acl.get_level(r, room, self.guest, is_bot=bot), acl.WORK)
+                self.assertEqual(acl.get_level(r, room, r.OWNER), acl.FULL)
+            # Explicit owner revoke still works per room
+            acl.set_level(r, '-20:0', self.guest, acl.NONE)
+            self.assertEqual(acl.get_level(r, '-20:0', self.guest), acl.NONE)
+            self.assertEqual(acl.get_level(r, '-2:934', self.guest), acl.WORK)
+
     def msg(self, text, owner=True, target_id=None, target_bot=False, chat_id=-2, topic=934):
         m = {
             'chat': {'id': chat_id, 'type': 'supergroup'},
@@ -134,3 +162,45 @@ class Grants(unittest.TestCase):
         rules = r._guest_persona_rules(room)
         self.assertIn('짓궂게', rules)
         self.assertNotIn('비밀 서버', rules)
+
+    def test_work_collaborator_reply_document_and_room_media_delivery(self):
+        room = self.room
+        self.values['group-work:-2'] = '1'
+        ws = r.workspace(room)
+        out_pdf = ws / 'converted.pdf'
+        out_pdf.write_bytes(b'%PDF-1.4\nconverted\n')
+        outside_pdf = ws.parent / 'outside.pdf'
+        outside_pdf.write_bytes(b'%PDF-1.4\noutside\n')
+
+        class FakeDocTG(Telegram):
+            def __init__(self):
+                super().__init__()
+                self.uploaded = []
+            def download(self, file_id, dest_dir):
+                p = dest_dir / f'{file_id}.hwpx'
+                p.write_bytes(b'PK\x03\x04dummy-hwpx')
+                return str(p)
+            def upload(self, method, field, path, **kw):
+                self.uploaded.append(path.name)
+                return {'ok': True, 'result': {'message_id': 777}}
+
+        ftg = FakeDocTG()
+        seen_prompts = []
+        def fake_claude(rm, prompt, route, note):
+            seen_prompts.append(prompt)
+            return f'변환 완료!\nMEDIA:{out_pdf}\nMEDIA:{outside_pdf}'
+
+        m = self.msg('@taemong_bot 이거 PDF로 변환해줘', owner=False)
+        m['reply_to_message'] = {
+            'chat': {'id': -2},
+            'message_thread_id': 934,
+            'from': {'id': 555, 'first_name': 'Sender'},
+            'document': {'file_id': 'doc123', 'file_name': '샘플_문서.hwpx', 'mime_type': 'application/octet-stream', 'file_size': 1024},
+        }
+        with patch.object(r, 'BOT', 'taemong_bot'), patch.object(r, 'run_claude', side_effect=fake_claude):
+            r.process(ftg, m, True)
+        self.assertEqual(len(seen_prompts), 1)
+        self.assertIn('답장 대상 첨부: 샘플_문서.hwpx', seen_prompts[0])
+        self.assertIn(str(ws), seen_prompts[0])
+        self.assertEqual(ftg.uploaded, ['converted.pdf'])
+        self.assertTrue(any('허용되지 않은 경로' in str(e) for e in ftg.events))

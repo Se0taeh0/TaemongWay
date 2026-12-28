@@ -52,6 +52,7 @@ class Review(unittest.TestCase):
             progress.record(0,'파일 확인')
             self.assertTrue(first.wait(5))
             self.assertIn('도구 1회',seen[0])
+            self.assertIn('⏳ 작업 중',seen[0])
             self.assertIn('…',seen[0])
             for k in range(500):progress.record(k,'검색','완료')
         finally:result=progress.close('중단')
@@ -1218,7 +1219,7 @@ class Review(unittest.TestCase):
             self.assertEqual(rt.get('_result'),'00000000-0000-0000-0000-000000000088')
         r.BOT='relaybot';r.BOT_ID=88
         with patch.dict(r.CONF,peer_rooms={'-2:617':{'33':'otherbot'}},default={'engine':'agy','model':'gemini-4-neon-high'}), \
-             patch.object(r,'guest_answer') as ga,patch.object(r,'run_codex') as rx,patch.object(r,'run_agy',return_value='agy피어응답') as ra:
+             patch.object(r,'guest_answer') as ga,patch.object(r,'run_codex') as rx,patch.object(r,'guest_agy_answer',return_value='agy피어응답') as ra:
             r.original_handle(self.t,{'message_id':99,'chat':{'id':-2,'type':'supergroup'},'is_topic_message':True,'message_thread_id':617,
                                       'from':{'id':33,'is_bot':True,'username':'otherbot'},'text':'@relaybot 도움'})
         ga.assert_not_called();rx.assert_not_called();ra.assert_called_once()
@@ -2207,6 +2208,7 @@ class Review(unittest.TestCase):
         # 15. Token & reply optimization: fast_chat lean prompt, stable system note, ctx dedup, same-engine AGY compaction
         self.assertTrue(r._FAST_CHAT_PAT.fullmatch('야'))
         self.assertTrue(r._FAST_CHAT_PAT.fullmatch('안녕'))
+        self.assertTrue(r._FAST_CHAT_PAT.fullmatch('고마워'))
         self.assertFalse(r._FAST_CHAT_PAT.fullmatch('응'))
         self.assertFalse(r._FAST_CHAT_PAT.fullmatch('알았어'))
         self.assertFalse(r._FAST_CHAT_PAT.fullmatch('고쳐'))
@@ -2286,7 +2288,7 @@ class Review(unittest.TestCase):
         p_rst=cli('core/guard.py',str(root/'missing'),'-2:499',stdin=json.dumps({'tool_name':'Bash','tool_input':{'command':'systemctl --user restart taemong-relay.service'}}))
         self.assertEqual(json.loads(p_rst.stdout)['hookSpecificOutput']['permissionDecision'],'deny')
         self.assertIn('sandbox_mode="read-only"',r.codex_flags('-2:326',route={'ephemeral_guest':True}))
-        self.assertEqual(r.claude_tools('-2:326',{'_grant_level':r.room_access.WORK}),'Read,Write,Edit,Glob,Grep,WebSearch,WebFetch')
+        self.assertEqual(r.claude_tools('-2:326',{'_grant_level':r.room_access.WORK}),'Read,Write,Edit,Glob,Grep,Bash,WebSearch,WebFetch')
         self.assertEqual(r.claude_tools('-2:326',{'ephemeral_guest':True}),'WebSearch,WebFetch')
         _mp = patch.object(r.control, 'mode', return_value='chat'); _mp.start(); self.addCleanup(_mp.stop)
         with patch.dict(r.CONF,agy_skip_permissions=True):

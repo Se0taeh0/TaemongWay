@@ -17,6 +17,77 @@ class MediaTest(unittest.TestCase):
         self.root = Path(tmp.name) / 'work'
         self.root.mkdir()
 
+    def test_owner_roots_and_sensitive_alias(self):
+        from relay_media import prepare_partial
+
+        home = self.root.parent / 'home'
+        workdir = self.root.parent / 'project'
+        home.mkdir()
+        workdir.mkdir()
+        home_file = home / 'home.pdf'
+        work_file = workdir / 'project.pdf'
+        for path in (home_file, work_file):
+            path.write_bytes(b'%PDF-1.4\nfixture\n')
+        blocked = home / '.ssh' / 'alias.pdf'
+        blocked.parent.mkdir()
+        blocked.symlink_to(home_file)
+        links = f'MEDIA:{home_file}\nMEDIA:{work_file}\nMEDIA:{blocked}'
+        errors = []
+        _, paths = prepare_partial(links, self.root, SECRET, extra_roots=(workdir, home),
+                                   owner_mode=True, failures=errors)
+        self.assertEqual(paths, [str(home_file), str(work_file)])
+        self.assertEqual(errors, ['보안 경로 차단'])
+        with self.assertRaises(PermissionError):
+            prepare(f'MEDIA:{home_file}', self.root, SECRET)
+
+    def test_owner_any_nonsecret_path_and_strict_secret_block(self):
+        from relay_media import prepare_partial
+        home = self.root.parent / 'home'
+        export = self.root.parent / 'external_export'
+        codex_img = home / '.codex' / 'generated_images' / 'abc' / 'out.png'
+        codex_img.parent.mkdir(parents=True)
+        export.mkdir(parents=True)
+        raw = base64.b64decode('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jRZkAAAAASUVORK5CYII=')
+        codex_img.write_bytes(raw)
+        pdf = export / '샘플 보고서.pdf'
+        pdf.write_bytes(b'%PDF-1.4\nfixture\n')
+        dot_ok = home / '.gitignore'
+        dot_ok.write_text('*.pyc\n')
+
+        # Owner can attach non-secret files anywhere (hidden dir, external export dir, spaces in name)
+        errors = []
+        clean, paths = prepare_partial(
+            f'MEDIA:{codex_img}\n[문서](sandbox:{pdf})\nMEDIA:{dot_ok}',
+            self.root, SECRET, extra_roots=(), owner_mode=True, failures=errors,
+        )
+        self.assertEqual(errors, [])
+        self.assertEqual(paths, [str(codex_img.resolve()), str(pdf.resolve()), str(dot_ok.resolve())])
+
+        # Non-owner is strictly confined to room workspace
+        g_err = []
+        _, g_paths = prepare_partial(
+            f'MEDIA:{codex_img}\nMEDIA:{pdf}',
+            self.root, SECRET, extra_roots=(), owner_mode=False, failures=g_err,
+        )
+        self.assertEqual(g_paths, [])
+        self.assertEqual(len(g_err), 2)
+
+        # Real secrets remain strictly blocked even in owner mode
+        codex_auth = home / '.codex' / 'auth.json'
+        codex_auth.write_text('{"token":"x"}')
+        claude_cred = home / '.claude' / '.credentials.json'
+        claude_cred.parent.mkdir(parents=True)
+        claude_cred.write_text('{}')
+        ssh_key = home / '.ssh' / 'id_ed25519'
+        ssh_key.parent.mkdir(parents=True)
+        ssh_key.write_text('key')
+        for secret_file in (codex_auth, claude_cred, ssh_key):
+            s_err = []
+            c_s, p_s = prepare_partial(f'MEDIA:{secret_file}', self.root, SECRET, owner_mode=True, failures=s_err)
+            self.assertEqual(p_s, [], secret_file)
+            self.assertEqual(s_err, ['보안 경로 차단'], secret_file)
+            self.assertIn('보안 경로 차단', c_s)
+
     def test_links(self):
         p = self.root / 'a.png'
         p.write_bytes(base64.b64decode('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jRZkAAAAASUVORK5CYII='))

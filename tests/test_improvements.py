@@ -859,13 +859,13 @@ class Improvements(unittest.TestCase):
         rec_txt, _ = r.recent(f'{r.LIB}:0')
         self.assertIn('[첨부: voice]', rec_txt)
 
-        # 8. _validate_artifact_safe masks secrets in .svg without deleting the user's source file
+        # 8. _validate_artifact_safe masks secrets in .svg without altering the user's source file
         ws = r.workspace('-2:705')
         bad_svg = ws / 'leak.svg'
         bad_svg.write_text('<svg>AIzaSyDummySecretToken1234567890</svg>')
         masked = r._validate_artifact_safe(bad_svg)
+        self.assertEqual(masked, b'<svg>[REDACTED]</svg>')
         self.assertNotIn(b'AIzaSyDummySecretToken1234567890', masked)
-        # Keep the user's source file untouched on disk.
         self.assertEqual(bad_svg.read_text(), '<svg>AIzaSyDummySecretToken1234567890</svg>')
 
     def test_r2_6_recall_cron_agy_pool_and_auto_compact_cooldown(self):

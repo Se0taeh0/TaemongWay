@@ -48,8 +48,7 @@ def _agy_env():
 
 def _agy_unrestricted(room, route, mode_override=None):
     chat = room.split(':')[0] if ':' in str(room) else ''
-    allowed_set = r.ALLOWED_CHATS | {r.OWNER} | ({r.LIB} if r.LIB else set())
-    return (r.CONF.get('agy_skip_permissions') is True and chat in allowed_set
+    return (r.CONF.get('agy_skip_permissions') is True and chat in r.allowed_chats_set(include_owner=True)
             and r._native_access(room, route, mode_override=mode_override) == 'develop')
 
 
@@ -576,9 +575,8 @@ def run_agy(room, prompt, route, note, on_chunk=None):
     env = _agy_env()
     note_hash = route.get('_base_note_hash') or hashlib.sha256(note.encode()).hexdigest()[:16]
     warm_enabled = (r.control.managed and r.CONF.get('agy_warm_pool') is True and r.control.run is r._ORIG_CONTROL_RUN)
-    allow_persist = (warm_enabled and not ephemeral and not route.get('scheduled') and not route.get('_delegate_depth')
-                     and not route.get('ephemeral_guest') and not route.get('_fast_chat')
-                     and route.get('_grant_level') is None)
+    allow_persist = (warm_enabled and not ephemeral and r.is_owner_route(route)
+                     and not route.get('_delegate_depth') and not route.get('_fast_chat'))
     warm_key = (model, str(cwd), bool(unrestricted), tuple(add_dirs), eff_arg) if warm_enabled else None
     p = None
     live_proc = None
@@ -649,10 +647,12 @@ def run_agy(room, prompt, route, note, on_chunk=None):
         raw_err = r._txt(getattr(p, 'stderr', '')).strip()
         combined = raw_err + '\n' + raw_out
         if p.returncode:
-            if r.AUTH_PAT.search(combined):
-                raise r.AuthError(combined[-200:])
+            if r.EXPIRED_PAT.search(combined):
+                raise r.AuthError('OAuth session expired')
             if r.RATE_PAT.search(combined):
                 raise r.RateLimitError(combined[-200:])
+            if r.AUTH_PAT.search(combined):
+                raise r.AuthError(combined[-200:])
             raise RuntimeError(f'agy 실패 (exit {p.returncode}): {combined[-300:]}')
         res_text = ''
         parts_buf = []
