@@ -53,6 +53,9 @@ class WizardTests(unittest.TestCase):
         config = json.loads(self.routes.read_text())
         self.assertEqual(config["allowed_chats"], [])
         self.assertEqual(config["guest_chat"], 0)
+        self.assertIs(config["shared_room_default_work"], True)
+        self.assertEqual(config["shared_readonly_roots"], [])
+        self.assertEqual(config["compact_after_tokens"], 90000)
         self.assertEqual(config["default"]["engine"], "codex")
         self.assertIn(self.token, self.env.read_text())
 
