@@ -204,6 +204,24 @@ class GatewayOptimizations(unittest.TestCase):
                 self.assertEqual(len(seen_prompts), 2)
                 self.assertIn('입금 확인 알림 추가', seen_prompts[1][1])
 
+    def test_agy_work_mode_uses_sandboxed_exec_not_plan(self):
+        cmds = []
+        ok_out = json.dumps({'event': 'result', 'result': {'status': 'SUCCESS', 'response': 'done'}}) + '\n'
+        def fake_run(cmd, **kw):
+            cmds.append(cmd)
+            return subprocess.CompletedProcess(cmd, 0, ok_out, '')
+        with patch.dict(r.CONF, agy_skip_permissions=True), patch.object(r.control, 'run', side_effect=fake_run):
+            r.run_agy('-2:559', 'work', {'engine': 'agy', 'model': 'gemini-4-hydrogen-low', '_grant_level': r.room_access.WORK}, 'note')
+            r.run_agy('-2:559', 'chat', {'engine': 'agy', 'model': 'gemini-4-hydrogen-low', '_grant_level': r.room_access.CHAT}, 'note')
+            r.run_agy('-2:559', 'owner', {'engine': 'agy', 'model': 'gemini-4-hydrogen-low'}, 'note')
+        self.assertIn('--dangerously-skip-permissions', cmds[0])
+        self.assertIn('--sandbox', cmds[0])
+        self.assertNotIn('plan', cmds[0])
+        self.assertIn('plan', cmds[1])
+        self.assertIn('--sandbox', cmds[1])
+        self.assertIn('--dangerously-skip-permissions', cmds[2])
+        self.assertNotIn('--sandbox', cmds[2])
+
     def test_relaxed_attachment_extra_roots_blocks_sensitive(self):
         with tempfile.TemporaryDirectory() as td:
             home = Path(td)

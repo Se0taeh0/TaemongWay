@@ -327,7 +327,7 @@ def system_note(chat_id, thread_id, route, room_mode=None, allow_media=None, aut
         note += " 파일 첨부: MEDIA:/절대경로"
     access = _native_access(f'{chat_id}:{thread_id}', route, mode_override=room_mode)
     native_direct = route.get('engine') in ('claude', 'codex', 'agy') and access in ('develop', 'work')
-    if route.get('engine')=='agy' and not _agy_unrestricted(f'{chat_id}:{thread_id}',route,mode_override=room_mode):
+    if route.get('engine')=='agy' and _agy_mod._agy_exec_mode(f'{chat_id}:{thread_id}',route,mode_override=room_mode)=='plan':
         note += ' 과거 대화·기억은 주어진 자료나 recall로만 조회하고 셸 실행 금지.'
     if room_mode is not None:
         if not _guarded:

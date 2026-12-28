@@ -52,6 +52,17 @@ def _agy_unrestricted(room, route, mode_override=None):
             and r._native_access(room, route, mode_override=mode_override) == 'develop')
 
 
+def _agy_exec_mode(room, route, mode_override=None):
+    """Return AGY execution mode: 'full' (owner/develop), 'work' (sandboxed work), or 'plan'."""
+    if _agy_unrestricted(room, route, mode_override=mode_override):
+        return 'full'
+    chat = room.split(':')[0] if ':' in str(room) else ''
+    if (r.CONF.get('agy_skip_permissions') is True and chat in r.allowed_chats_set(include_owner=True)
+            and r._native_access(room, route, mode_override=mode_override) == 'work'):
+        return 'work'
+    return 'plan'
+
+
 def _kill_proc(proc):
     try:
         if proc.stdin and not proc.stdin.closed:
@@ -134,10 +145,13 @@ def _agy_reap_expired():
 atexit.register(_agy_cleanup_pool)
 
 
-def _agy_stream_cmd(agy_bin, model, unrestricted, add_dirs, eff_arg, resume_sid=None):
-    if unrestricted:
+def _agy_stream_cmd(agy_bin, model, exec_mode, add_dirs, eff_arg, resume_sid=None):
+    if exec_mode is True or exec_mode == 'full':
         cmd = [agy_bin, '--input-format', 'stream-json', '--output-format', 'stream-json',
                '--model', model, '--dangerously-skip-permissions', '--disable-slash-commands']
+    elif exec_mode == 'work':
+        cmd = [agy_bin, '--input-format', 'stream-json', '--output-format', 'stream-json',
+               '--model', model, '--dangerously-skip-permissions', '--sandbox', '--disable-slash-commands']
     else:
         cmd = [agy_bin, '--input-format', 'stream-json', '--output-format', 'stream-json',
                '--model', model, '--mode', 'plan', '--sandbox', '--disable-slash-commands']
@@ -555,9 +569,11 @@ def run_agy(room, prompt, route, note, on_chunk=None):
             r.kv_set('notehash:' + r.scope(room), nh_agy)
         note_part = f'{note}\n\n'
     full = _fit_prompt_with_note(note_part, prompt, max(1000, 110000 - len(img_hint.encode('utf-8')))) + img_hint
-    unrestricted = r._agy_unrestricted(room, route)
-    if unrestricted:
+    exec_mode = _agy_exec_mode(room, route)
+    if exec_mode == 'full':
         cmd = [agy_bin, '--output-format', 'stream-json', '--model', model, '--dangerously-skip-permissions', '--disable-slash-commands']
+    elif exec_mode == 'work':
+        cmd = [agy_bin, '--output-format', 'stream-json', '--model', model, '--dangerously-skip-permissions', '--sandbox', '--disable-slash-commands']
     else:
         cmd = [agy_bin, '--output-format', 'stream-json', '--model', model, '--mode', 'plan', '--sandbox', '--disable-slash-commands']
     add_dirs = []
@@ -577,7 +593,7 @@ def run_agy(room, prompt, route, note, on_chunk=None):
     warm_enabled = (r.control.managed and r.CONF.get('agy_warm_pool') is True and r.control.run is r._ORIG_CONTROL_RUN)
     allow_persist = (warm_enabled and not ephemeral and r.is_owner_route(route)
                      and not route.get('_delegate_depth') and not route.get('_fast_chat'))
-    warm_key = (model, str(cwd), bool(unrestricted), tuple(add_dirs), eff_arg) if warm_enabled else None
+    warm_key = (model, str(cwd), exec_mode == 'full', tuple(add_dirs), eff_arg) if warm_enabled else None
     p = None
     live_proc = None
     live_turns = 0
@@ -597,7 +613,7 @@ def run_agy(room, prompt, route, note, on_chunk=None):
                 else:
                     turn_note_part = ''
                 turn_full = _fit_prompt_with_note(turn_note_part, delta_base, max(1000, 110000 - len(img_hint.encode('utf-8')))) + img_hint
-                s_cmd = _agy_stream_cmd(agy_bin, model, unrestricted, add_dirs, eff_arg, resume_sid=sid)
+                s_cmd = _agy_stream_cmd(agy_bin, model, exec_mode, add_dirs, eff_arg, resume_sid=sid)
                 r.meter.turn_base_usage = sess.get('usage')
                 p, got_ok = r._agy_send_turn(s_proc, s_cmd, '', turn_full, r.RUN_TIMEOUT, on_chunk=cb, keep_alive=True)
                 if p is not None:
@@ -622,7 +638,7 @@ def run_agy(room, prompt, route, note, on_chunk=None):
                     spawned = r._agy_spawn_stream(warm_key, agy_bin, resume_sid=sid)
                     s_proc, init_line, _ = spawned if spawned is not None else (None, '', None)
                 if s_proc is not None:
-                    s_cmd = _agy_stream_cmd(agy_bin, model, unrestricted, add_dirs, eff_arg, resume_sid=sid)
+                    s_cmd = _agy_stream_cmd(agy_bin, model, exec_mode, add_dirs, eff_arg, resume_sid=sid)
                     p, got_ok = r._agy_send_turn(s_proc, s_cmd, init_line, full, r.RUN_TIMEOUT, on_chunk=cb, keep_alive=True)
                     if p is not None and got_ok and s_proc.poll() is None:
                         live_proc = s_proc
