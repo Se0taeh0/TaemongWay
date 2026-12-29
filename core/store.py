@@ -315,24 +315,25 @@ def packets(root,room,start,end,budget=32000):
         if buf:yield '\n'.join(buf)
 
 
-def packets_group(root,anchor_scope,start,end,budget=32000):
-    """Aggregate a day's messages across all active topic rooms in the same owner group."""
+def packets_group(root,anchor_scope,start,end,budget=32000,shared_chats=()):
+    """Aggregate a day's owner turns across the owner group, plus shared_chats (labelled S: instead of T:)."""
     parts=anchor_scope.split(':')
     if len(parts)!=3 or not parts[2].startswith('owner-'):
         yield from packets(root,anchor_scope,start,end,budget)
         return
     chat_id,_,owner_tag=parts
-    like_pat=f'{chat_id}:%:{owner_tag}'
+    pats=[f'{c}:%:{owner_tag}' for c in dict.fromkeys([chat_id,*map(str,shared_chats)])]
+    where='('+' OR '.join(['room LIKE ?']*len(pats))+')'
     with closing(connect(root)) as db:
         rooms=[r[0] for r in db.execute(
-            'SELECT DISTINCT room FROM history WHERE room LIKE ? AND ts>=? AND ts<? ORDER BY room',
-            (like_pat,start,end)).fetchall()]
+            f'SELECT DISTINCT room FROM history WHERE {where} AND ts>=? AND ts<? ORDER BY room',
+            (*pats,start,end)).fetchall()]
         if not rooms or rooms==[anchor_scope]:
             yield from packets(root,anchor_scope,start,end,budget)
             return
         cur=db.execute(
-            'SELECT seq,room,role,body FROM history WHERE room LIKE ? AND ts>=? AND ts<? ORDER BY ts,seq',
-            (like_pat,start,end))
+            f'SELECT seq,room,role,body FROM history WHERE {where} AND ts>=? AND ts<? ORDER BY ts,seq',
+            (*pats,start,end))
         buf=[];size=0
         while True:
             page=cur.fetchmany(100)
@@ -340,11 +341,12 @@ def packets_group(root,anchor_scope,start,end,budget=32000):
             for seq,room,role,body in page:
                 if role=='user' and is_system_noise(body):
                     continue
-                topic=room.split(':')[1]
-                line=json.dumps([seq,f'T:{topic}',role,body],ensure_ascii=False)
+                chat,topic=room.split(':')[:2]
+                tag=('T:' if chat==chat_id else 'S:')+topic
+                line=json.dumps([seq,tag,role,body],ensure_ascii=False)
                 if len(line)+1>budget:
                     step=(budget-160)//6
-                    lines=(json.dumps([seq,f'T:{topic}',role,i//step+1,(len(body)+step-1)//step,body[i:i+step]],ensure_ascii=False)
+                    lines=(json.dumps([seq,tag,role,i//step+1,(len(body)+step-1)//step,body[i:i+step]],ensure_ascii=False)
                            for i in range(0,len(body),step))
                 else:lines=(line,)
                 for line in lines:

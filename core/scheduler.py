@@ -145,6 +145,11 @@ def check_job(job):
             raise PermissionError('inactive scheduled job')
 
 
+SHARED_NOTE = (' 자료에서 T:로 시작하는 방은 소유자 그룹, S:로 시작하는 방은 여럿이 쓰는 공유방이다. '
+               '공유방 자료는 소유자가 직접 시키거나 결정하거나 만든 것만 소유자가 한 일로 쓰고, 해당 주제 줄에 함께 묶어라. '
+               '다른 사람이 한 일, 다른 사람의 이름과 개인정보는 쓰지 마라.')
+
+
 def daily_report(prompt, parts, ask, day):
     """Summarize the day as one report; long days are noted in order, then merged once."""
     head = f'{prompt}\n\n대상 날짜: {day}\n'
@@ -307,7 +312,10 @@ def run_job(tg, job, now=None):
             if key == DAILY:
                 start = now.replace(hour=0, minute=0, second=0, microsecond=0).timestamp()
                 end = min(start + 86400, now.replace(second=0, microsecond=0).timestamp() + 60)
-                parts = list(r.store.packets_group(r.DATA, r.scope(job['room']), start, end)) or ['[]']
+                shared = ()
+                if r.CONF.get('daily_shared_rooms') is True:
+                    shared = [str(c) for c in r.CONF.get('allowed_chats', []) if str(c) != job['room'].split(':')[0]]
+                parts = list(r.store.packets_group(r.DATA, r.scope(job['room']), start, end, shared_chats=shared)) or ['[]']
             else:
                 parts = [script_out]
             eng = job.get('engine') if job.get('engine') in ('codex', 'gemini', 'agy') else ('claude' if r.control.managed else 'codex')
@@ -357,7 +365,7 @@ def run_job(tg, job, now=None):
                 return report
             if key == DAILY:
                 day = f'{now:%Y-%m-%d}'
-                result = daily_report(job['prompt'], parts, ask, day).strip()
+                result = daily_report(job['prompt'] + (SHARED_NOTE if shared else ''), parts, ask, day).strip()
                 if r.CONF.get('daily_note') is True:
                     check_job(job)
                     try:

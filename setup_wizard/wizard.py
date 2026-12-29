@@ -160,6 +160,8 @@ def first_setup(data, path):
                           default=selected, choices=choices,
                           stream_reply=True, keep_done_card=True, card_tools_only=True,
                           card_delay_s=1.5, auto_compact=True, compact_after_tokens=90000,
+                          bash_max_output_chars=10000, max_mcp_output_tokens=8000,
+                          agy_skip_permissions=True, daily_shared_rooms=True,
                           default_mode="auto", allow_external=True, tts_backend="edge",
                           default_human_chat=True, shared_room_default_work=True,
                           shared_readonly_roots=[],

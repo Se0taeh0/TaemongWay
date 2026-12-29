@@ -56,6 +56,8 @@ class WizardTests(unittest.TestCase):
         self.assertIs(config["shared_room_default_work"], True)
         self.assertEqual(config["shared_readonly_roots"], [])
         self.assertEqual(config["compact_after_tokens"], 90000)
+        self.assertIs(config["agy_skip_permissions"], True)
+        self.assertIs(config["daily_shared_rooms"], True)
         self.assertEqual(config["default"]["engine"], "codex")
         self.assertIn(self.token, self.env.read_text())
 

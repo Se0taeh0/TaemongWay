@@ -51,7 +51,7 @@
 
 ### 6. 파일 · 음성 · 외부 연동 · 운영 자동화
 - **파일·음성·미디어**: 문서·사진·코드 첨부 수신(답장 원문 포함), 비동기 내구 첨부 전송(`core/delivery.py`), 로컬 STT/TTS 음성 대화, 선택형 Gmail·Notion·원격 PC 어댑터를 지원합니다.
-- **무중단 안전 재시작 & 크론**: 진행 중인 작업과 답장 큐가 끝날 때까지 기다린 뒤 재시작(`scripts/self_restart.sh`, `scripts/restart_guard.py`)하며, 내장 크론 스케줄러(`jobs.json`)와 비AI 한도 동기화(`core/quota_sync.py`)를 포함합니다.
+- **무중단 안전 재시작 · 크론 · 웹 대시보드**: 진행 중인 작업과 답장 큐가 끝날 때까지 기다린 뒤 재시작(`scripts/self_restart.sh`, `scripts/restart_guard.py`)하며, 내장 크론 스케줄러(`jobs.json` · 공유방 본인 작업 포함 일일 요약), 비AI 한도 동기화(`core/quota_sync.py`), 외부 패키지 없는 읽기 전용 웹 대시보드(`dashboard.py`)와 금고 관리 도구(`scripts/taemong_vault.py`)를 포함합니다.
 - **네트워크 차단 격리 테스트**: `./tests/run.sh`가 `libseccomp`로 네트워크를 차단한 임시 복사본에서 전체 테스트 스위트를 검증합니다.
 
 ---
@@ -132,6 +132,8 @@ python3 setup_wizard/wizard.py
 | `share_all_topics` / `excluded_share_topics` | 소유자 그룹의 모든 토픽방 간 맥락 공유 및 제외 토픽 지정 |
 | `card_tools_only` / `keep_done_card` | 실제 도구 사용 시에만 진행 카드 표시 및 완료 카드 유지 여부 |
 | `auto_compact` / `compact_after_tokens` | 토큰 기준 자동 요약 압축 (기본 90k) |
+| `agy_skip_permissions` | `true`면 소유자 방·공유방 작업 권한에서 Antigravity(Gemini) 도구·명령 실행 활성화 |
+| `daily_shared_rooms` | `true`면 일일 요약 보고에 공유방에서 소유자가 직접 지시·수행한 작업도 포함 (타인 정보 제외) |
 | `allow_external` | Gmail · Notion · 격리 브라우저 · SSH 어댑터 활성화 여부 |
 
 ---
@@ -167,6 +169,7 @@ python3 setup_wizard/wizard.py
 ```text
 TaemongWay/
 ├── relay.py                     # 메인 게이트웨이 런타임 (폴링, 라우팅, 컨텍스트, 명령 처리)
+├── dashboard.py                 # 외부 의존성 없는 읽기 전용 웹 대시보드 (기본 127.0.0.1:8787)
 ├── install.sh                   # Ubuntu / WSL 한 줄 설치 스크립트
 ├── jobs.json                    # 내장 크론 예약 작업 설정
 ├── requirements-optional.txt    # 음성(STT/TTS)·브라우저 선택 패키지 목록
@@ -185,7 +188,7 @@ TaemongWay/
 │   ├── telethon_listener.py     # 동료 봇 읽기 전용 수신기 및 방 정보 소켓 서버
 │   ├── broker.py / vault_store.py / adapters.py     # 격리 브라우저 브로커, 이중 금고, 외부 어댑터
 │   └── scheduler.py / quota_sync.py / quota_view.py # 크론 스케줄러, 비AI 한도 동기화 및 알림
-├── scripts/                     # 안전 재시작(self_restart.sh, restart_guard.py), 문구 갱신
+├── scripts/                     # 안전 재시작(self_restart.sh, restart_guard.py), 금고 CLI(taemong_vault.py), 문구 갱신
 ├── setup_wizard/                # 대화형 CLI · Linux GUI · Windows(WSL/SSH) 원클릭 설치 마법사
 ├── tests/                       # 오프라인 seccomp 격리 테스트 스위트 (tests/run.sh)
 └── .github/workflows/           # Windows 설치 파일 자동 빌드·릴리스 워크플로

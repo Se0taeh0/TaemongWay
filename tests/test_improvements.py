@@ -365,6 +365,22 @@ class Improvements(unittest.TestCase):
         self.assertIn('독립에이전트 버그 수정', h)
         self.assertNotIn('ASYNC DELEGATION', h)
 
+    def test_packets_group_adds_shared_chats_only_when_asked(self):
+        now = time.time()
+        k1 = r.scope('-2:6')
+        tag = k1.split(':')[2]
+        with store.connect(r.DATA) as db:
+            store.insert(db, k1, 'user', '내 방 작업', now, 's1')
+            store.insert(db, f'-77:6:{tag}', 'user', '공유방에서 시킨 일', now + 1, 's2')
+            store.insert(db, f'-88:6:{tag}', 'user', '목록에 없는 방', now + 2, 's3')
+            store.insert(db, '-77:6:owner-999', 'user', '다른 사람 기록', now + 3, 's4')
+        self.assertNotIn('공유방에서 시킨 일', '\n'.join(store.packets_group(r.DATA, k1, now - 60, now + 60)))
+        joined = '\n'.join(store.packets_group(r.DATA, k1, now - 60, now + 60, shared_chats=['-77']))
+        self.assertIn('"S:6", "user", "공유방에서 시킨 일"', joined)
+        self.assertIn('"T:6", "user", "내 방 작업"', joined)
+        self.assertNotIn('목록에 없는 방', joined)
+        self.assertNotIn('다른 사람 기록', joined)
+
     def test_daily_report_merges_parts_into_one(self):
         seen=[]
         def ask(p):

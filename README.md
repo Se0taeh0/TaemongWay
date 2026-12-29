@@ -51,7 +51,7 @@ Only **one** CLI needs to be installed and signed in to start. Connecting **two 
 
 ### 6. Files, Voice, External Adapters & Reliable Ops
 - **Files, Voice & Adapters**: Direct and reply photo/document attachments, durable asynchronous media queue (`core/delivery.py`), local STT/TTS voice replies, and optional owner-only Gmail, Notion, and SSH/PC adapters.
-- **Graceful Drain Restart & Cron**: Waits for active jobs and queued replies before restarting (`scripts/self_restart.sh`, `scripts/restart_guard.py`), plus built-in cron scheduling (`jobs.json`) and non-AI quota sync (`core/quota_sync.py`).
+- **Graceful Drain Restart, Cron & Web Dashboard**: Waits for active jobs and queued replies before restarting (`scripts/self_restart.sh`, `scripts/restart_guard.py`), plus built-in cron scheduling (`jobs.json` with shared-room owner-only daily reports), non-AI quota sync (`core/quota_sync.py`), a standalone read-only web dashboard (`dashboard.py`), and the vault CLI (`scripts/taemong_vault.py`).
 - **Offline Seccomp-Isolated Tests**: `./tests/run.sh` runs the full suite inside temporary copies with network sockets blocked via `libseccomp`.
 
 ---
@@ -132,6 +132,8 @@ Generated automatically by the setup wizard. Key fields:
 | `share_all_topics` / `excluded_share_topics` | Share context across all owner topics and exclude specific topics |
 | `card_tools_only` / `keep_done_card` | Show progress cards only when tools run and keep completed cards |
 | `auto_compact` / `compact_after_tokens` | Automatic token-threshold compaction (default 90k) |
+| `agy_skip_permissions` | When `true`, enables Antigravity (Gemini) tool/shell execution for owner and sandboxed shared-room work |
+| `daily_shared_rooms` | When `true`, daily reports also include the owner's own actions in shared rooms (excluding other participants) |
 | `allow_external` | Enable optional Gmail / Notion / isolated browser / SSH adapters |
 
 ---
@@ -167,6 +169,7 @@ Generated automatically by the setup wizard. Key fields:
 ```text
 TaemongWay/
 ├── relay.py                     # Main gateway runtime (polling, routing, context, commands)
+├── dashboard.py                 # Standalone zero-dependency read-only web dashboard (127.0.0.1:8787)
 ├── install.sh                   # Ubuntu / WSL one-line installer
 ├── jobs.json                    # Built-in cron job definitions
 ├── requirements-optional.txt    # Optional voice (STT/TTS) & browser packages
@@ -185,7 +188,7 @@ TaemongWay/
 │   ├── telethon_listener.py     # Read-only peer-bot listener & room_info socket server
 │   ├── broker.py / vault_store.py / adapters.py     # Browser broker, dual vault & external adapters
 │   └── scheduler.py / quota_sync.py / quota_view.py # Cron runner, non-AI quota sync & alerts
-├── scripts/                     # Drain-safe restart (self_restart.sh, restart_guard.py) & phrases
+├── scripts/                     # Drain-safe restart (self_restart.sh, restart_guard.py), vault CLI (taemong_vault.py) & phrases
 ├── setup_wizard/                # Interactive CLI, Linux GUI & Windows (WSL/SSH) installer
 ├── tests/                       # Offline seccomp-isolated test suite (tests/run.sh)
 └── .github/workflows/           # Windows Setup.exe build & release workflow
