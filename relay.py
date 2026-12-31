@@ -1501,8 +1501,12 @@ def _asset_notes_split(key,text):
     skill_hint=bool(re.search(r'(?:스킬|skill)',text,re.I))
     # Resolve common Korean names even if the caller does not know the slug.
     aliases={'옵시디언':'obsidian','피디에프':'pdf','엑셀':'xlsx','한글파일':'hancom-hwp-automation-pc',
-                          '텔레그램 봇':'telegram-group-bot-admin','노션':'notion-team-docs','파워포인트':'pptx',
+             '텔레그램 봇':'telegram-group-bot-admin','노션':'notion-team-docs','파워포인트':'pptx',
              '브라우저 금고':'browser-login-with-vault','내 컴퓨터':'windows-pc-ssh-ops',
+             'PC 조작':'pc-desktop-control','pc 조작':'pc-desktop-control','피시 조작':'pc-desktop-control',
+             '화면 조작':'pc-desktop-control','컴퓨터 조작':'pc-desktop-control',
+             '에고라이트':'ego-lite-pc','에고 라이트':'ego-lite-pc','에고 브라우저':'ego-lite-pc',
+             'ego lite':'ego-lite-pc','ego-lite':'ego-lite-pc',
              '연구실 서버':'lab-gpu-server-jobs','브라우저 오류':'blocked-page-recovery'}
     inferred={v for term,v in aliases.items() if term in text} if profile and not name else set()
     if profile and not name:

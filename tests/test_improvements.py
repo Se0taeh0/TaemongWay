@@ -219,6 +219,8 @@ class Improvements(unittest.TestCase):
                                     'supports_streaming': 'true', 'message_thread_id': '2'}.items():
                     self.assertEqual(parts[name].get_content().strip(), value)
                 self.assertEqual(parts['video'].get_payload(decode=True), data)
+                self.assertEqual(parts['thumbnail'].get_content_type(), 'image/jpeg')
+                self.assertEqual(parts['thumbnail'].get_payload(decode=True), thumbnail)
 
     def test_redaction_context(self):
         for text in ('Bearer 인증 방식', '비밀번호: 변경 방법', '비밀번호: 재설정 절차',

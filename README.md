@@ -50,7 +50,7 @@ Only **one** CLI needs to be installed and signed in to start. Connecting **two 
 - **Dual-Backed Password Vault & Isolated Browser**: Keyring + encrypted backup (`core/vault_store.py`) paired with an origin-locked browser broker (`core/broker.py`) supporting downloads and no-always-allow vault fills.
 
 ### 6. Files, Voice, External Adapters & Reliable Ops
-- **Files, Voice & Adapters**: Direct and reply photo/document attachments, durable asynchronous media queue (`core/delivery.py`), local STT/TTS voice replies, and optional owner-only Gmail, Notion, and SSH/PC adapters.
+- **Files, Voice, Adapters & On-Demand PC Control**: Direct and reply photo/document attachments, durable asynchronous media queue (`core/delivery.py`), local STT/TTS voice replies, optional owner-only Gmail/Notion/SSH adapters, and an on-demand Windows Session-1 desktop control bridge (`scripts/pc_desktop.py`, `scripts/pc_desktop_bridge.py`) for screenshots, UI Automation trees, mouse/keyboard input, file dialogs, and `ego-browser` with automatic idle shutdown.
 - **Graceful Drain Restart, Cron & Web Dashboard**: Waits for active jobs and queued replies before restarting (`scripts/self_restart.sh`, `scripts/restart_guard.py`), plus built-in cron scheduling (`jobs.json` with shared-room owner-only daily reports), non-AI quota sync (`core/quota_sync.py`), a standalone read-only web dashboard (`dashboard.py`), and the vault CLI (`scripts/taemong_vault.py`).
 - **Offline Seccomp-Isolated Tests**: `./tests/run.sh` runs the full suite inside temporary copies with network sockets blocked via `libseccomp`.
 
@@ -188,7 +188,7 @@ TaemongWay/
 │   ├── telethon_listener.py     # Read-only peer-bot listener & room_info socket server
 │   ├── broker.py / vault_store.py / adapters.py     # Browser broker, dual vault & external adapters
 │   └── scheduler.py / quota_sync.py / quota_view.py # Cron runner, non-AI quota sync & alerts
-├── scripts/                     # Drain-safe restart (self_restart.sh, restart_guard.py), vault CLI (taemong_vault.py) & phrases
+├── scripts/                     # Drain-safe restart (self_restart.sh, restart_guard.py), vault CLI (taemong_vault.py), Windows PC desktop control (pc_desktop*.py) & phrases
 ├── setup_wizard/                # Interactive CLI, Linux GUI & Windows (WSL/SSH) installer
 ├── tests/                       # Offline seccomp-isolated test suite (tests/run.sh)
 └── .github/workflows/           # Windows Setup.exe build & release workflow

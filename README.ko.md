@@ -50,7 +50,7 @@
 - **이중 암호화 비밀번호 금고 & 격리 브라우저**: 키링 + 암호화 파일 이중 보관(`core/vault_store.py`)과 허용 주소 잠금 자동 로그인·파일 다운로드를 지원하는 브라우저 브로커(`core/broker.py`)를 제공합니다.
 
 ### 6. 파일 · 음성 · 외부 연동 · 운영 자동화
-- **파일·음성·미디어**: 문서·사진·코드 첨부 수신(답장 원문 포함), 비동기 내구 첨부 전송(`core/delivery.py`), 로컬 STT/TTS 음성 대화, 선택형 Gmail·Notion·원격 PC 어댑터를 지원합니다.
+- **파일·음성·미디어·원격 PC 제어**: 문서·사진·코드 첨부 수신(답장 원문 포함), 비동기 내구 첨부 전송(`core/delivery.py`), 로컬 STT/TTS 음성 대화, 선택형 Gmail·Notion·원격 PC 어댑터, 그리고 필요할 때만 윈도우 데스크톱 세션에서 켜져 화면 캡처·UI 트리·마우스/키보드·파일 대화상자·`ego-browser`를 제어하고 유휴 시 자동 종료되는 온디맨드 브리지(`scripts/pc_desktop.py`, `scripts/pc_desktop_bridge.py`)를 지원합니다.
 - **무중단 안전 재시작 · 크론 · 웹 대시보드**: 진행 중인 작업과 답장 큐가 끝날 때까지 기다린 뒤 재시작(`scripts/self_restart.sh`, `scripts/restart_guard.py`)하며, 내장 크론 스케줄러(`jobs.json` · 공유방 본인 작업 포함 일일 요약), 비AI 한도 동기화(`core/quota_sync.py`), 외부 패키지 없는 읽기 전용 웹 대시보드(`dashboard.py`)와 금고 관리 도구(`scripts/taemong_vault.py`)를 포함합니다.
 - **네트워크 차단 격리 테스트**: `./tests/run.sh`가 `libseccomp`로 네트워크를 차단한 임시 복사본에서 전체 테스트 스위트를 검증합니다.
 
@@ -188,7 +188,7 @@ TaemongWay/
 │   ├── telethon_listener.py     # 동료 봇 읽기 전용 수신기 및 방 정보 소켓 서버
 │   ├── broker.py / vault_store.py / adapters.py     # 격리 브라우저 브로커, 이중 금고, 외부 어댑터
 │   └── scheduler.py / quota_sync.py / quota_view.py # 크론 스케줄러, 비AI 한도 동기화 및 알림
-├── scripts/                     # 안전 재시작(self_restart.sh, restart_guard.py), 금고 CLI(taemong_vault.py), 문구 갱신
+├── scripts/                     # 안전 재시작(self_restart.sh, restart_guard.py), 금고 CLI(taemong_vault.py), 온디맨드 윈도우 PC 제어(pc_desktop*.py), 문구 갱신
 ├── setup_wizard/                # 대화형 CLI · Linux GUI · Windows(WSL/SSH) 원클릭 설치 마법사
 ├── tests/                       # 오프라인 seccomp 격리 테스트 스위트 (tests/run.sh)
 └── .github/workflows/           # Windows 설치 파일 자동 빌드·릴리스 워크플로
