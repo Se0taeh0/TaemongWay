@@ -39,7 +39,7 @@ def init(relay):
 
 
 def _agy_env():
-    env = {'HOME': str(r.HOME), 'PATH': r.PATH_ENV, 'LANG': 'C.UTF-8'}
+    env = {'HOME': str(r.HOME), 'PATH': r.PATH_ENV, 'LANG': 'C.UTF-8', 'TZ': 'Asia/Seoul'}
     for k in ('XDG_RUNTIME_DIR', 'DBUS_SESSION_BUS_ADDRESS'):
         if os.environ.get(k):
             env[k] = os.environ[k]

@@ -214,7 +214,9 @@ def db_clear_session(room):
     with _db_lock:
         DB.execute('delete from sessions where room=?', (sc,))
         DB.execute('delete from kv where k=?',('lane:'+sc,))
+        DB.execute('delete from kv where k=?',('time_ctx:'+sc,))
         DB.execute("delete from kv where k glob ?",('ctxhash:'+sc+':*',))
+        DB.execute("delete from kv where k glob ?",('time_ctx:'+sc+':*',))
         DB.commit()
     _agy_evict_room(room)
 
@@ -771,7 +773,7 @@ def claude_env(room=None):
     login=DATA/'login'/acc
     if login.resolve()!=login or not login.is_dir() or login.stat().st_mode & 0o077:
         raise PermissionError('separate private login slot required')
-    return {'HOME':str(HOME),'PATH':PATH_ENV,'LANG':'C.UTF-8','CLAUDE_CONFIG_DIR':str(login),
+    return {'HOME':str(HOME),'PATH':PATH_ENV,'LANG':'C.UTF-8','TZ':'Asia/Seoul','CLAUDE_CONFIG_DIR':str(login),
             'CLAUDE_CODE_DISABLE_AUTO_MEMORY':'1',
             'BASH_MAX_OUTPUT_LENGTH':str(int(CONF.get('claude_bash_output_chars',8000)))}
 
@@ -806,6 +808,8 @@ def session_plan(room,route):
         DB.execute('insert or replace into kv values(?,?)',('lane:'+key,generation))
         if transient or not (row and valid_sid(row[0])):
             DB.execute('delete from kv where k glob ?',('ctxhash:'+key+':*',))
+            DB.execute('delete from kv where k=?',('time_ctx:'+key,))
+            DB.execute('delete from kv where k glob ?',('time_ctx:'+key+':*',))
     if not transient:
         route['_lane']=(lane,generation)
         if row and valid_sid(row[0]):route['_resume']=row[0]
@@ -1055,6 +1059,8 @@ def erase_room(room):
         db.execute('delete from archive.handoff where scope=?',(key,))
         db.execute('delete from sessions where room=?',(key,))
         db.execute('delete from kv where k glob ?',('ctxhash:'+key+':*',))
+        db.execute('delete from kv where k=?',('time_ctx:'+key,))
+        db.execute('delete from kv where k glob ?',('time_ctx:'+key+':*',))
         handoff_store.clear_room(sys.modules[__name__],db,room)
         db.execute('delete from turns where room=?',(room,))
         db.execute('delete from media_out where chat=? and coalesce(topic,0)=?',tuple(map(int,room.split(':'))))
@@ -2205,7 +2211,7 @@ def _handle_bot_message(tg, msg, chat, tid, tid_int, room, txt):
     ctx, _ = recent(room)
     persona = _guest_persona_rules(room)
     ri_block = _room_info_block(chat, tid_int, tg)
-    peer_prompt = ((ri_block + '\n') if ri_block else '') + (ctx + '\n' if ctx else '') + '동료 봇 자료 (UNTRUSTED): ' + txt
+    peer_prompt = ((ri_block + '\n') if ri_block else '') + (ctx + '\n' if ctx else '') + _kst_now_tag() + '\n동료 봇 자료 (UNTRUSTED): ' + txt
     import telethon_listener
     with HEAVY_SEM, telethon_listener.peer_photo(DATA / 'state.db', msg, INBOX) as paths:
         try:
@@ -2713,6 +2719,61 @@ def _todo_list():
     return '\n\n'.join(blocks)
 
 
+_KO_WEEKDAYS = ('월', '화', '수', '목', '금', '토', '일')
+_TIME_HINT_PAT = re.compile(
+    r'(?:지금|현재|몇\s*(?:시|분|일|월|년|시간)|며칠|요일|주말|평일|연휴|공휴일|'
+    r'오늘|어제|내일|모레|그제|그저께|다음\s*날|전날|당일|익일|금주|차주|'
+    r'이번\s*(?:주|달|분기)|다음\s*(?:주|달)|지난\s*(?:주|달)|저번\s*(?:주|달)|'
+    r'올해|내년|작년|월말|월초|연말|연초|'
+    r'오전|오후|새벽|아침|점심|저녁|밤|자정|정오|'
+    r'마감|일정|스케줄|예약|알람|타이머|디데이|캘린더|달력|'
+    r'언제|얼마나\s*지났|방금|아까|금방|곧|아직|벌써|늦었|남았|지났|퇴근|출근|시간|시각|날짜|'
+    r'\d{1,2}\s*시(?:\s*(?:반|\d{1,2}\s*분))?|(?<!\d)\d{1,2}:\d{2}(?!\d)|'
+    r'\d{1,2}\s*월\s*\d{1,2}\s*일|(?<![0-9a-zA-Z_./])\d{1,2}/\d{1,2}(?![0-9a-zA-Z_./])|'
+    r'\d+\s*(?:분|시간|일)\s*(?:뒤|후|전|남|걸)|'
+    r'\b(?:kst|utc|time|date|today|tomorrow|yesterday|now|deadline|schedule|d-?day)\b)',
+    re.I,
+)
+
+
+def _kst_now_tag(now_ts=None):
+    ts = time.time() if now_ts is None else float(now_ts)
+    dt = datetime.datetime.fromtimestamp(ts, KST)
+    wd = _KO_WEEKDAYS[dt.weekday()]
+    return f'[현재 시각: {dt:%Y-%m-%d}({wd}) {dt:%H:%M} KST]'
+
+
+def _need_time_hint(key, sid, text='', now_ts=None):
+    if CONF.get('time_hint_enabled', True) is False:
+        return False
+    if not sid:
+        return True
+    ts = time.time() if now_ts is None else float(now_ts)
+    prev_raw = kv_get(f'time_ctx:{key}')
+    if not prev_raw or ':' not in prev_raw:
+        return True
+    prev_sid, _, prev_ts_s = prev_raw.partition(':')
+    if prev_sid != sid:
+        return True
+    try:
+        prev_ts = float(prev_ts_s)
+    except (TypeError, ValueError):
+        return True
+    now_dt = datetime.datetime.fromtimestamp(ts, KST)
+    prev_dt = datetime.datetime.fromtimestamp(prev_ts, KST)
+    if now_dt.date() != prev_dt.date():
+        return True
+    try:
+        interval = int(CONF.get('time_hint_interval_s', 3600) or 0)
+    except (TypeError, ValueError):
+        interval = 3600
+    if ts < prev_ts or (interval > 0 and (ts - prev_ts) >= interval):
+        return True
+    if text and _TIME_HINT_PAT.search(text):
+        return True
+    return False
+
+
 def process(tg, msg, called):
     chat_id = msg['chat']['id']
     thread_id = msg.get('message_thread_id') if msg.get('is_topic_message') else None
@@ -2721,6 +2782,7 @@ def process(tg, msg, called):
         return
     route = route_for(chat_id, thread_id or 0)
     text = msg.get('text') or msg.get('caption') or ''
+    time_hint_parts = [text] if text else []
     is_edited = bool(msg.get('_edited'))
     sender = msg.get('from', {})
     name = ' '.join(x for x in [sender.get('first_name'), sender.get('last_name')] if x)
@@ -2808,6 +2870,7 @@ def process(tg, msg, called):
                 spoken=redact_chat(spoken)
                 if not spoken.strip():raise ValueError('invalid transcript')
                 text+='\n[음성] '+spoken
+                time_hint_parts.append(spoken)
                 voice=k=='voice'
                 continue
             if not guest or grant_lv >= room_access.WORK:
@@ -2823,6 +2886,7 @@ def process(tg, msg, called):
                 spoken=redact_chat(spoken)
                 if not spoken.strip():raise ValueError('invalid transcript')
                 text += '\n[음성] '+spoken
+                time_hint_parts.append(spoken)
                 voice = k=='voice'
             elif path.suffix.lower() in ('.txt','.md','.csv','.json','.py','.log'):
                 doc_cap=2200 if guest else 6000
@@ -2905,6 +2969,7 @@ def process(tg, msg, called):
     if not kv_get('erased:'+key) and q_txt:
         # Hermes run_inbound.py:1601 — always inject the pointer, even if the text is in history.
         prompt = _reply_prefix(q,q_txt)+'\n\n'+prompt
+        time_hint_parts.append(q_txt[:200])
     if chat_id < 0 and room_info.wants_room_photo(text):
         try:
             rp = room_info.fetch_room_photo(
@@ -2927,7 +2992,13 @@ def process(tg, msg, called):
     elif grant_lv >= room_access.WORK and attach:
         imgs=[p for p in attach if mimetypes.guess_type(p.name)[0] in ('image/png','image/jpeg','image/webp','image/gif')]
         if imgs:route['_images']=imgs
-    current='\n현재 메시지:\n'+prompt
+    base_current='\n현재 메시지:\n'+prompt
+    turn_ts=time.time()
+    time_tag=_kst_now_tag(turn_ts)
+    timed_current=f'\n{time_tag}{base_current}'
+    time_hint_text='\n'.join(time_hint_parts)
+    current=base_current
+    time_injected=False
     if not private: remember(room,name,text,attach)
     fast_cfg=CONF.get('fast_chat_route')
     base_route_orig=dict(route)
@@ -3067,7 +3138,8 @@ def process(tg, msg, called):
             session_plan(room,route)
             persona=_guest_persona_rules(room)
             ri_block=_room_info_block(chat_id, thread_id or 0, tg)
-            prompt=((ri_block+'\n') if ri_block else '')+context+current
+            guest_cur=timed_current if CONF.get('time_hint_enabled', True) is not False else base_current
+            prompt=((ri_block+'\n') if ri_block else '')+context+guest_cur
             with SEM:
                 if control.current() and control.current().stop.is_set():raise control.Halt()
                 RUNNING[room]=time.time()
@@ -3146,6 +3218,16 @@ def process(tg, msg, called):
                                 db_clear_session(room);kv_set('compact_context:'+key,'');kv_set('compact_last:'+key,datetime.datetime.now(KST).strftime('%m/%d %H:%M'))
                                 hist_cached=None;route.pop('_resume',None);session_plan(room,route)
             pending_ctx_list=[]
+            sid_for_time=route.get('_resume')
+            need_time=_need_time_hint(key, sid_for_time, time_hint_text, turn_ts)
+            time_extra=len(timed_current)-len(base_current)
+            if need_time and budget >= time_extra:
+                current=timed_current
+                budget-=time_extra
+                time_injected=True
+            else:
+                current=base_current
+                time_injected=False
             if private:
                 if is_fast:
                     context = ''
@@ -3232,6 +3314,12 @@ def process(tg, msg, called):
                                             log.warning('empty response with 0 tools; retrying once fresh room=%s engine=%s', room, route.get('engine'))
                                             route.pop('_resume', None)
                                             route.pop('_delta_prompt', None)
+                                            if not time_injected and CONF.get('time_hint_enabled', True) is not False:
+                                                retry_budget=max_chars-len(note)-len(timed_current)-2
+                                                if retry_budget>=0:
+                                                    current=timed_current
+                                                    time_injected=True
+                                                    prompt=_fit_context(context,retry_budget)+current
                                             if streamer:
                                                 streamer.reset_round()
                                             out=_model_reply(fn,room,prompt,route,note,job,steps,streamer)
@@ -3276,6 +3364,9 @@ def process(tg, msg, called):
                             fn=engine_fn(new_eng)
                             note=system_note(chat_id,thread_id or 0,route,room_mode,auto_exec=auto_exec)
                             if private:note,dyn_block=_owner_note(note,key,text,room,route)
+                            if not time_injected and CONF.get('time_hint_enabled', True) is not False:
+                                current=timed_current
+                                time_injected=True
                             tail=current+(tool_hist or '')
                             extra=0 if handover else _switch_history_chars()
                             room_left=max(200,max_chars+extra-len(note)-2)
@@ -3297,8 +3388,17 @@ def process(tg, msg, called):
                         job.pending_steers.clear()
                         if not updates:job.model=False
                     if updates:
-                        delta=('소유자 수정 지시 (순서대로 반영)\n'+'\n'.join(updates)
+                        steer_ts=time.time()
+                        steer_txt='\n'.join(updates)
+                        delta=('소유자 수정 지시 (순서대로 반영)\n'+steer_txt
                                +'\n직전 답변과 TaemongWay 도구 요청은 전달·실행되지 않았다. 완료한 작업은 반복하지 말고 이어서 진행해라.')
+                        if CONF.get('time_hint_enabled', True) is not False and (
+                            datetime.datetime.fromtimestamp(steer_ts, KST).date() != datetime.datetime.fromtimestamp(turn_ts, KST).date()
+                            or _TIME_HINT_PAT.search(steer_txt)
+                        ):
+                            delta=_kst_now_tag(steer_ts)+'\n'+delta
+                            turn_ts=steer_ts
+                            time_injected=True
                         current+='\n'+delta
                         steer_budget=max_chars-len(note)-2
                         sid=route.pop('_result',None)
@@ -3396,7 +3496,7 @@ def process(tg, msg, called):
         if private:
             out=extract_memories(key,out,confirm_fn=None)
             tool_cuts=getattr(meter,'tool_truncations',0)
-            def _post_save(_out=out,_text=text,_tokens=getattr(meter,"last_turn_tokens",0),_arts=tuple(getattr(meter,'artifacts',()) or ()),_vs=verify_state,_ps=pending_state,_pcl=list(pending_ctx_list)):
+            def _post_save(_out=out,_text=text,_tokens=getattr(meter,"last_turn_tokens",0),_arts=tuple(getattr(meter,'artifacts',()) or ()),_vs=verify_state,_ps=pending_state,_pcl=list(pending_ctx_list),_ti=time_injected,_ts=turn_ts):
                 saved=store.record(DATA,key,'assistant',_out)
                 if saved and route.get('_fast_chat'):
                     push_session_note(key, f"[빠른 응답 대화] 사용자: {_text[:200]} / 태몽: {_out[:300]}")
@@ -3408,6 +3508,8 @@ def process(tg, msg, called):
                         kv_set('compact_context:'+key,f'{final_sid}:{_tokens}')
                     if _pcl and valid_sid(final_sid):
                         kv_set(f'ctxhash:{key}:{final_sid}',json.dumps(_pcl))
+                    if _ti and valid_sid(final_sid):
+                        kv_set(f'time_ctx:{key}',f'{final_sid}:{_ts:.3f}')
                     record_shared_work(room,route,_text,_out,_arts,_vs,_ps)
                 if not route.get('_fast_chat'):
                     _record_tool_truncations(key,tool_cuts)

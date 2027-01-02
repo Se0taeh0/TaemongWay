@@ -527,7 +527,7 @@ def _run_worker(tg, room, scope, info, prompt_body, batch_total, batch_idx):
                                 '이어서 완료 파일 경로와 남은 작업을 적어라. 인증·일반 오류에는 쓰지 마라.')
                 sub_note = base_note + profile + bg_rule
                 sub_prompt = (
-                    f"[백그라운드 작업 #B{info['id']}: {info['title']}]\n{prompt_body[:6000]}\n\n"
+                    f"[백그라운드 작업 #B{info['id']}: {info['title']}]\n{r._kst_now_tag()}\n{prompt_body[:6000]}\n\n"
                     "[최종 답변 분량·형식 — 최우선 준수]\n"
                     "- 목록·표·전문 작성을 요청받은 게 아니면 반드시 전체 300~400자 이내, 3~5줄(한 줄 1문장)로만 짧게 보고해라.\n"
                     "- 생 URL 나열, 커밋 해시·파일명·코드 용어·테스트 세부 분해·긴 문단 불릿 금지. 결론·주의점·남은 결정만 자연스러운 한국어 반말로."

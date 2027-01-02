@@ -1,6 +1,6 @@
 """Resolve the authentication directory before attributing usage to a slot."""
 def codex_env(data, home, path, slot, default):
-    env = {'HOME': str(home), 'PATH': path, 'LANG': 'C.UTF-8'}
+    env = {'HOME': str(home), 'PATH': path, 'LANG': 'C.UTF-8', 'TZ': 'Asia/Seoul'}
     if slot not in ('A', 'B'):
         if slot == default:
             return env

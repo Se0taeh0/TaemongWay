@@ -332,7 +332,7 @@ def delegate_task(room, route, target, content):
     chat, tid = map(int, room.split(':'))
     sub_route = {'engine': sub_eng, 'model': sub_mod, 'name': 'subagent', 'ephemeral': True, '_delegate_depth': 1}
     sub_note = r.system_note(chat, tid, sub_route, room_mode=None, allow_media=False)
-    sub_prompt = '[하위 조사·분석 작업 (파일 수정·외부 실행 금지) · 1500자 이내로 핵심만 간결히 답하라]\n' + content[:3000]
+    sub_prompt = f'[하위 조사·분석 작업 (파일 수정·외부 실행 금지) · 1500자 이내로 핵심만 간결히 답하라]\n{r._kst_now_tag()}\n' + content[:3000]
     fn = r.engine_fn(sub_eng)
     r.meter.delegates = cnt + 1
     res = fn(room, sub_prompt, sub_route, sub_note)
